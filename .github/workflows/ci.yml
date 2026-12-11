@@ -1,0 +1,166 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  biosanity:
+    name: biosanity (Rust)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: biosanity
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: biosanity
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: cargo run --release -- demo --out demo_data
+      - run: cargo run --release -- expr --matrix demo_data/expr_matrix.tsv --meta demo_data/expr_meta.tsv --out demo_data/expr.tsv --html demo_data/expr.html --json demo_data/expr.json
+      - run: cargo run --release -- dose --input demo_data/dose.csv --group-by drug --out demo_data/dose.tsv --html demo_data/dose.html --json demo_data/dose.json
+      - run: cargo run --release -- pdb --report demo_data/1xyz_validation.xml --coords demo_data/toy_h.pdb --out demo_data/pdb.tsv --html demo_data/pdb.html --json demo_data/pdb.json --pymol demo_data/flags.pml
+      - run: cargo run --release -- calibrate --n 100 --boot 20 --seed 3
+
+  geo-repro-checker:
+    name: geo-repro-checker (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: geo-repro-checker
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: geo-repro-checker/pyproject.toml
+      - run: pip install -e ".[dev,notebook]"
+      - run: ruff check .
+      - run: pytest -q
+      - name: Notebook runs end to end
+        run: jupyter nbconvert --to notebook --execute notebooks/walkthrough.ipynb --output /tmp/executed.ipynb
+
+  microscopy-qc:
+    name: microscopy-qc (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: microscopy-qc
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: microscopy-qc/pyproject.toml
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -q
+
+  platelint:
+    name: platelint (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: platelint
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: platelint/pyproject.toml
+      - run: pip install -e ".[dev,excel]"
+      - run: pytest -q
+      - name: CLI demo smoke test
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: platelint demo --out "$RUNNER_TEMP/platelint-demo"
+
+  signal-quality-auditor:
+    name: signal-quality-auditor (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: signal-quality-auditor
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: signal-quality-auditor/pyproject.toml
+      - run: pip install -e ".[all]"
+      - run: ruff check .
+      - run: pytest
+      - name: Offline end-to-end validation
+        run: python -m sqa validate --selftest --duration 150 --bidmc-records 3 --out "$RUNNER_TEMP/val"
+
+  signal-quality-auditor-gui:
+    name: signal-quality-auditor GUI (Rust)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: signal-quality-auditor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: signal-quality-auditor/gui
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libvulkan1 libgtk-3-dev
+      - run: cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path gui/Cargo.toml
