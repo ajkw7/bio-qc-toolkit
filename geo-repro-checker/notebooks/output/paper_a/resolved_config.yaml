@@ -1,0 +1,30 @@
+config:
+  preprocessing.log_transform: auto
+  preprocessing.normalization: none
+  preprocessing.filter: none
+  preprocessing.probe_collapse: max_mean
+  preprocessing.gene_column: null
+  statistics.test: welch
+  statistics.multiple_testing: BH
+  statistics.alpha: 0.05
+  statistics.lfc_threshold: 1.0
+  statistics.paired_by: none
+  statistics.covariates: '[]'
+  figure.type: volcano
+  figure.top_labels: 10
+  figure.volcano_y: adjusted
+provenance:
+  preprocessing.log_transform: default
+  preprocessing.normalization: default
+  preprocessing.filter: default
+  preprocessing.probe_collapse: default
+  preprocessing.gene_column: default
+  statistics.test: default
+  statistics.multiple_testing: default
+  statistics.alpha: methods_text
+  statistics.lfc_threshold: methods_text
+  statistics.paired_by: default
+  statistics.covariates: default
+  figure.type: spec
+  figure.top_labels: default
+  figure.volcano_y: default

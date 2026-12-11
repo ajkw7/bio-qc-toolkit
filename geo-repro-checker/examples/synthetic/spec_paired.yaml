@@ -1,0 +1,30 @@
+# Simulated paper with a paired design. The spec does not name the pairing field; the checker must find it.
+paper:
+  title: A synthetic paired tumour signature (demo)
+  figure: Figure 3A
+  methods_text: Tumour and matched normal samples from the same patient were compared with a paired t-test.
+    Genes with Benjamini-Hochberg FDR < 0.05 and fold change > 1.5 were considered significant (Figure
+    3A).
+  claims:
+    n_significant: 81
+    n_up: 48
+    n_down: 33
+    top_genes:
+      GENE0205: up
+      GENE0174: up
+      GENE1473: up
+      GENE1186: down
+      GENE0846: down
+      GENE0821: up
+      GENE0490: up
+      MARCHF1: up
+    tolerance: 0.05
+geo:
+  accession: GSE900001
+  soft_path: GSE900001_family.soft
+groups:
+  column: tissue
+  case: tumor
+  control: normal
+figure:
+  type: volcano

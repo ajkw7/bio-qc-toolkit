@@ -1,0 +1,56 @@
+{
+  "accession": "GSE900001",
+  "verdict": "REPRODUCED",
+  "n_significant": 81,
+  "n_ambiguities": 17,
+  "n_consequential": 7,
+  "likely_explanation": [],
+  "stability": {
+    "unit": "subject",
+    "n_runs": 8,
+    "sampled": false,
+    "baseline_n_sig": 81,
+    "n_sig_min": 47,
+    "n_sig_max": 72,
+    "min_jaccard": 0.5802469135802469,
+    "median_jaccard": 0.6529079280083296,
+    "baseline_verdict": "REPRODUCED",
+    "verdict_flips": 8,
+    "fragile_genes": 39,
+    "most_influential": [
+      "P01",
+      "P06",
+      "P07"
+    ]
+  },
+  "checks": [
+    {
+      "name": "n_significant",
+      "claimed": 81.0,
+      "observed": 81,
+      "passed": true,
+      "detail": "exact"
+    },
+    {
+      "name": "n_up",
+      "claimed": 48.0,
+      "observed": 48,
+      "passed": true,
+      "detail": "exact"
+    },
+    {
+      "name": "n_down",
+      "claimed": 33.0,
+      "observed": 33,
+      "passed": true,
+      "detail": "exact"
+    },
+    {
+      "name": "top_genes",
+      "claimed": 8,
+      "observed": 8,
+      "passed": true,
+      "detail": "8/8 claimed genes significant in the claimed direction"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geo-repro-checker"
+version = "0.2.0"
+description = "Try to recreate a paper's headline figure from a GEO dataset and log every ambiguity."
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "GEOparse>=2.0.4",
+    "pandas>=2.0",
+    "numpy",
+    "scipy>=1.9",
+    "statsmodels",
+    "matplotlib",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+notebook = ["jupyter", "nbformat", "nbconvert", "ipykernel"]
+llm = ["anthropic"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+repro-check = "repro_checker.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["repro_checker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501", "E731", "B905"]

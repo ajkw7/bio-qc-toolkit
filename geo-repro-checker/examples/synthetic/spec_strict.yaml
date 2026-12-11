@@ -1,0 +1,32 @@
+# Same simulated paper, but the spec also holds its significant-gene list and results table.
+paper:
+  title: A synthetic tumour signature (demo)
+  figure: Figure 2B
+  methods_text: Differential expression between tumour and adjacent normal tissue was assessed with a
+    t-test. Genes with p < 0.05 and fold change > 2 were considered significant and are shown in the volcano
+    plot (Figure 2B).
+  claims:
+    n_significant: 102
+    n_up: 57
+    n_down: 45
+    top_genes:
+      GENE0205: up
+      GENE1730: up
+      MARCHF1: up
+      GENE0727: down
+      GENE0931: down
+      GENE0846: down
+      GENE0196: down
+      GENE0012: down
+    tolerance: 0.05
+    significant_genes_file: paper_significant_genes.txt
+    results_table: paper_results.csv
+geo:
+  accession: GSE900001
+  soft_path: GSE900001_family.soft
+groups:
+  column: tissue
+  case: tumor
+  control: normal
+figure:
+  type: volcano

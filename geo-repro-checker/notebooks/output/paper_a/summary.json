@@ -1,0 +1,59 @@
+{
+  "accession": "GSE900001",
+  "verdict": "PARTIAL",
+  "n_significant": 73,
+  "n_ambiguities": 16,
+  "n_consequential": 5,
+  "likely_explanation": [
+    "Changing `statistics.multiple_testing` from `BH` to `none` alone reproduces every claim.",
+    "34 of 2000 combinations of the unpinned choices reproduce every claim."
+  ],
+  "stability": {
+    "unit": "sample",
+    "n_runs": 16,
+    "sampled": false,
+    "baseline_n_sig": 73,
+    "n_sig_min": 61,
+    "n_sig_max": 71,
+    "min_jaccard": 0.8266666666666667,
+    "median_jaccard": 0.8639392817475009,
+    "baseline_verdict": "PARTIAL",
+    "verdict_flips": 0,
+    "fragile_genes": 15,
+    "most_influential": [
+      "GSM9001",
+      "GSM9002",
+      "GSM9012"
+    ]
+  },
+  "checks": [
+    {
+      "name": "n_significant",
+      "claimed": 102.0,
+      "observed": 73,
+      "passed": false,
+      "detail": "-28.4% vs claim (tolerance 5%)"
+    },
+    {
+      "name": "n_up",
+      "claimed": 57.0,
+      "observed": 44,
+      "passed": false,
+      "detail": "-22.8% vs claim (tolerance 5%)"
+    },
+    {
+      "name": "n_down",
+      "claimed": 45.0,
+      "observed": 29,
+      "passed": false,
+      "detail": "-35.6% vs claim (tolerance 5%)"
+    },
+    {
+      "name": "top_genes",
+      "claimed": 8,
+      "observed": 8,
+      "passed": true,
+      "detail": "8/8 claimed genes significant in the claimed direction"
+    }
+  ]
+}

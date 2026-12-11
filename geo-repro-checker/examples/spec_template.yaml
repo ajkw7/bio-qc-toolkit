@@ -1,0 +1,69 @@
+# Methods spec template. Everything except geo and groups is optional.
+# Anything you leave out is resolved from the methods text, then from a default,
+# and either way it is written to the ambiguity log and varied in the sensitivity run.
+# Pin a value here only when the paper actually states it.
+
+paper:
+  title: "Title of the paper"
+  figure: "Figure 2B"
+  # Paste the methods paragraph(s) verbatim. The checker scans them for hints (test, FDR,
+  # fold-change cut-off, normalisation, ...) and flags what it cannot do (ComBat / surrogate
+  # variables, count-based RNA-seq tools, re-processing from CEL files).
+  methods_text: >
+    Differential expression was assessed with a t-test. Genes with p < 0.05 and
+    fold change > 2 were considered significant.
+  # extract: llm            # also let an LLM propose parameters; every proposal must quote the text
+  #                         # verbatim to be accepted (needs `pip install anthropic` and ANTHROPIC_API_KEY)
+
+  # Numbers and lists the paper gives about the figure. "Reproduced" is judged against these.
+  # The more specific, the better the checker can tell analysis choices apart.
+  claims:
+    n_significant: 102        # total significant genes
+    n_up: 62
+    n_down: 40
+    top_genes:                # a list of symbols, or symbol: up|down
+      TP53: up
+      MYC: down
+    tolerance: 0.10           # relative tolerance on the counts (default 0.10)
+    min_gene_overlap: 0.5     # share of top_genes that must be significant (default 0.5)
+    # significant_genes_file: paper_significant_genes.txt   # one symbol per line (or a CSV, first column)
+    # significant_genes: [TP53, MYC]                        # or inline
+    # min_jaccard: 0.8                                      # overlap needed with that list (default 0.8)
+    # results_table: supplementary_table_2.csv              # columns: gene, log2FC [, pvalue, padj]
+    # min_logfc_corr: 0.9                                   # Spearman rho needed on log2FC (default 0.9)
+
+geo:
+  accession: GSE12345        # downloaded with GEOparse into cache_dir
+  # soft_path: GSE12345_family.soft.gz   # use a local file instead (works offline)
+  # cache_dir: geo_cache
+  # platform: GPL570         # only needed when the series mixes platforms
+
+groups:
+  column: tissue             # a characteristics key, or title / source_name / description
+  case: tumor
+  control: normal
+  # exclude: [GSM1, GSM2]    # samples the paper dropped
+
+genes:
+  # alias_file: aliases.csv  # old,new symbols for anything beyond the built-in repairs
+  #                          # (1-Sep / SEPT2 -> SEPTIN2, MARCH1 -> MARCHF1, DEC1 -> DELEC1, Ensembl versions)
+
+# Optional: pin any choice the paper states explicitly. Pinned values are not varied.
+preprocessing:
+  # log_transform: auto      # auto | true | false
+  # normalization: quantile  # none | quantile | median
+  # filter: none             # none | low_expression
+  # probe_collapse: max_mean # max_mean | mean | median | first
+  # gene_column: Gene Symbol
+statistics:
+  # test: welch              # welch | student | limma_like | mannwhitney
+  # multiple_testing: BH     # BH | bonferroni | none
+  # alpha: 0.05
+  # lfc_threshold: 1.0       # log2 scale
+  # paired_by: patient       # metadata field with the subject id; "none" for unpaired.
+  #                          # If you leave it out and samples pair up, the checker finds the field and tells you.
+  # covariates: [age, batch] # metadata fields to adjust for (numeric or categorical)
+figure:
+  type: volcano              # volcano | pca | boxplot | heatmap
+  # volcano_y: adjusted      # adjusted | raw
+  # top_labels: 10

@@ -1,0 +1,16 @@
+param,baseline,value,baseline_n_sig,n_sig,rel_change_n_sig,n_up,n_down,jaccard,claims_passed,claims_total,reproduces
+preprocessing.normalization,none,quantile,81,91,0.12345679012345678,49,42,0.7916666666666666,2,4,False
+preprocessing.normalization,none,median,81,98,0.20987654320987653,54,44,0.79,1,4,False
+preprocessing.filter,none,low_expression,81,68,-0.16049382716049382,44,24,0.8170731707317073,1,4,False
+preprocessing.probe_collapse,max_mean,mean,81,86,0.06172839506172839,52,34,0.9195402298850575,2,4,False
+preprocessing.probe_collapse,max_mean,median,81,86,0.06172839506172839,52,34,0.9195402298850575,2,4,False
+preprocessing.probe_collapse,max_mean,first,81,81,0.0,48,33,1.0,4,4,True
+statistics.test,welch,student,81,81,0.0,48,33,1.0,4,4,True
+statistics.test,welch,limma_like,81,113,0.3950617283950617,64,49,0.7168141592920354,1,4,False
+statistics.test,welch,mannwhitney,81,54,-0.3333333333333333,34,20,0.6265060240963856,1,4,False
+statistics.multiple_testing,BH,bonferroni,81,15,-0.8148148148148148,10,5,0.18518518518518517,1,4,False
+statistics.multiple_testing,BH,none,81,141,0.7407407407407407,77,64,0.574468085106383,1,4,False
+statistics.lfc_threshold,0.585,0.0,81,81,0.0,48,33,1.0,4,4,True
+statistics.lfc_threshold,0.585,1.0,81,73,-0.09876543209876543,44,29,0.9012345679012346,1,4,False
+statistics.alpha,0.05,0.01,81,30,-0.6296296296296297,21,9,0.37037037037037035,1,4,False
+statistics.paired_by,patient,none,81,79,-0.024691358024691357,47,32,0.7582417582417582,4,4,True
