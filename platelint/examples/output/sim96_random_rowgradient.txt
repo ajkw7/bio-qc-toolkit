@@ -1,0 +1,19 @@
+Plate 'sim96_random_rowgradient': 96-well (8x12), 96 wells with data -> FAIL
+----------------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge +0.4% vs interior, d=+0.08, p=0.98)
+  [FAIL] gradient: plate-wide linear drift - row: +11.6% across plate (p=1.9e-07); col: +0.5% across plate (p=0.82)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.02, p=0.24)
+  [PASS] spatial_clusters: no spatial clustering beyond edge/gradient (Moran I=-0.16, p=0.97)
+  [PASS] hot_spot: no localised patch (strongest window near G11: +4.3%, p=0.39)
+  [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+  [PASS] randomisation_clustering: same-condition wells touch about as often as chance (12% of neighbour pairs, p=0.14)
+  [PASS] control_placement: 16 controls are spread across the plate
+  [WARN] control_quality: Z'=0.77, robust Z'=0.72; pos control values trend with row (rho=+0.87, p=0.0048)
+  What to do:
+   - Plate-wide drift: randomise condition positions (and use a different randomisation on each plate) so the drift becomes noise, not bias. Check incubator/reader temperature uniformity and dispensing order.
+   - Control values trend with plate position, which independently confirms a positional bias: normalise per plate only after the layout is randomised, so controls span the whole plate.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 16 controls are spread across the plate

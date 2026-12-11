@@ -1,0 +1,22 @@
+Plate 'public_bioassays_384_toy': 384-well (16x24), 384 wells with data -> FAIL
+-------------------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge -3.4% vs interior, d=-0.21, p=0.13)
+  [FAIL] gradient: plate-wide linear drift - row: -30.2% across plate (p=3.8e-05); col: -1.6% across plate (p=0.85)
+  [FAIL] row_col_effect: rows differ beyond a linear trend (eps2=0.25, p=9.4e-13); row I is the most deviant (+269.7%)
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.81)
+  [FAIL] spatial_clusters: neighbouring wells are correlated after removing edge and linear trend (Moran I=0.45, p=0.001) - patches, hot spots or curved gradients
+  [FAIL] hot_spot: localised patch around I03: neighbouring wells read 150.8% higher than expected (d=+5.69, p=0.001)
+  [FAIL] randomisation_position: conditions are not spread evenly across: row (V=0.41, p=0.001), column (V=0.32, p=0.001), edge/interior (V=0.38, p=0.001)
+  [FAIL] randomisation_clustering: 70% of neighbouring wells share a condition vs 8% expected by chance (p=0.001) - conditions are clustered / blocked
+  [FAIL] control_placement: 100% of control wells sit on the outer ring, where edge effects are worst - they cannot report on the interior; all 'blank' controls are in a single column
+  [FAIL] confounding: positional artefacts are present AND conditions are arranged non-randomly: treatment effects cannot be separated from position. Re-randomise before trusting any condition comparison.
+  What to do:
+   - Plate-wide drift: randomise condition positions (and use a different randomisation on each plate) so the drift becomes noise, not bias. Check incubator/reader temperature uniformity and dispensing order.
+   - A specific row or column is off: check the matching channel/tip of the multichannel pipette or dispenser manifold, or a clogged nozzle. Rotate the plate 180 degrees between replicate plates.
+   - Hot spot near I03: look for a bubble, uneven cell seeding, a thermal block hot spot or a reader-optics artefact there; repeat that region on a fresh plate before trusting it.
+   - The condition layout is not random: use the suggested layout below (balanced across rows, columns, quadrants and edge, with replicates kept apart). Generate a fresh layout for each plate.
+   - Controls: spread pos and neg controls over several rows and columns, interleaved with samples and not only on the outer ring, so they can report - and correct for - position effects.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 8 controls are spread across the plate

@@ -1,0 +1,14 @@
+Plate 'sim384_random_hotspot': 384-well (16x24), 384 wells with data -> FAIL
+----------------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge -0.8% vs interior, d=-0.17, p=0.24)
+  [PASS] gradient: no linear drift - row: +0.6% across plate (p=0.52); col: +3.4% across plate (p=0.0013)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.45)
+  [FAIL] spatial_clusters: neighbouring wells are correlated after removing edge and linear trend (Moran I=0.26, p=0.001) - patches, hot spots or curved gradients
+  [FAIL] hot_spot: localised patch around I18: neighbouring wells read 10.4% higher than expected (d=+2.11, p=0.001)
+  [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+  [PASS] randomisation_clustering: same-condition wells touch about as often as chance (5% of neighbour pairs, p=0.51)
+  [PASS] control_placement: 32 controls are spread across the plate
+  [PASS] control_quality: Z'=0.76, robust Z'=0.72
+  What to do:
+   - Hot spot near I18: look for a bubble, uneven cell seeding, a thermal block hot spot or a reader-optics artefact there; repeat that region on a fresh plate before trusting it.

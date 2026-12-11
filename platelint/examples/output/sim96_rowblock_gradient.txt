@@ -1,0 +1,20 @@
+Plate 'sim96_rowblock_gradient': 96-well (8x12), 96 wells with data -> FAIL
+---------------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge +0.5% vs interior, d=+0.13, p=0.43)
+  [PASS] gradient: no linear drift - row: +4.3% across plate (p=0.031); col: -2.4% across plate (p=0.24)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.67)
+  [PASS] spatial_clusters: no spatial clustering beyond edge/gradient (Moran I=0.09, p=0.082)
+  [PASS] hot_spot: no localised patch (strongest window near C08: -3.8%, p=0.17)
+  [FAIL] randomisation_position: conditions are not spread evenly across: row (V=0.79, p=0.001), edge/interior (V=0.60, p=0.001)
+  [FAIL] randomisation_clustering: 47% of neighbouring wells share a condition vs 9% expected by chance (p=0.001) - conditions are clustered / blocked
+  [FAIL] control_placement: 'neg' controls cover less than half of the plate's rows or columns (p=0.001); all 'pos' controls are in a single row
+  [PASS] control_quality: Z'=0.91, robust Z'=0.87
+  [WARN] confounding: no positional artefact was detected, but the layout is non-random so one would go undetected and bias results (within-condition residuals have little power when conditions line up with position).
+  What to do:
+   - The condition layout is not random: use the suggested layout below (balanced across rows, columns, quadrants and edge, with replicates kept apart). Generate a fresh layout for each plate.
+   - Controls: spread pos and neg controls over several rows and columns, interleaved with samples and not only on the outer ring, so they can report - and correct for - position effects.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 16 controls are spread across the plate

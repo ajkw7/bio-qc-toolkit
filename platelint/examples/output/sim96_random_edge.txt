@@ -1,0 +1,19 @@
+Plate 'sim96_random_edge': 96-well (8x12), 96 wells with data -> FAIL
+---------------------------------------------------------------------
+  [FAIL] edge_effect: edge wells read 16.0% lower than interior (d=-2.37, p=2.4e-11)
+  [PASS] gradient: no linear drift - row: -0.9% across plate (p=0.69); col: -2.3% across plate (p=0.32)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.01, p=0.34)
+  [PASS] spatial_clusters: no spatial clustering beyond edge/gradient (Moran I=-0.11, p=0.92)
+  [PASS] hot_spot: no localised patch (strongest window near D12: -5.8%, p=0.8)
+  [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+  [PASS] randomisation_clustering: same-condition wells touch about as often as chance (12% of neighbour pairs, p=0.14)
+  [PASS] control_placement: 16 controls are spread across the plate
+  [PASS] control_quality: Z'=0.68, robust Z'=0.70
+  What to do:
+   - Edge effect (-16%): keep the outer ring free of samples AND controls - fill it with water/media - or use a humidity chamber / breathable seal and let the plate equilibrate to room temperature before incubating. If edge wells must be used, spread every condition evenly over edge and interior.
+   - Note: the design has too many wells to leave the outer ring empty; the suggested layout spreads each condition across the edge instead.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 16 controls are spread across the plate

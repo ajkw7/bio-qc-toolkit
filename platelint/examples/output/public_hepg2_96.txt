@@ -1,0 +1,20 @@
+Plate 'public_hepg2_96': 96-well (8x12), 96 wells with data -> FAIL
+-------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge +0.1% vs interior, d=+0.02, p=0.52)
+  [FAIL] gradient: plate-wide linear drift - row: -0.6% across plate (p=0.81); col: -10.7% across plate (p=4.7e-05)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.82)
+  [FAIL] spatial_clusters: neighbouring wells are correlated after removing edge and linear trend (Moran I=0.28, p=0.001) - patches, hot spots or curved gradients
+  [FAIL] hot_spot: localised patch around G07: neighbouring wells read 7.9% lower than expected (d=+1.55, p=0.001)
+  [FAIL] randomisation_position: conditions are not spread evenly across: row (V=0.92, p=0.001), edge/interior (V=0.69, p=0.001)
+  [FAIL] randomisation_clustering: 47% of neighbouring wells share a condition vs 8% expected by chance (p=0.001) - conditions are clustered / blocked
+  [INFO] control_placement: only 2 control wells - placement not assessed
+  [FAIL] confounding: positional artefacts are present AND conditions are arranged non-randomly: treatment effects cannot be separated from position. Re-randomise before trusting any condition comparison.
+  What to do:
+   - Plate-wide drift: randomise condition positions (and use a different randomisation on each plate) so the drift becomes noise, not bias. Check incubator/reader temperature uniformity and dispensing order.
+   - Hot spot near G07: look for a bubble, uneven cell seeding, a thermal block hot spot or a reader-optics artefact there; repeat that region on a fresh plate before trusting it.
+   - The condition layout is not random: use the suggested layout below (balanced across rows, columns, quadrants and edge, with replicates kept apart). Generate a fresh layout for each plate.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [INFO] control_placement: only 2 control wells - placement not assessed

@@ -1,0 +1,22 @@
+Plate 'sim96_edgecontrols_edge': 96-well (8x12), 96 wells with data -> FAIL
+---------------------------------------------------------------------------
+  [FAIL] edge_effect: edge wells read 8.9% lower than interior (d=-1.63, p=9.8e-07)
+  [PASS] gradient: no linear drift - row: +1.2% across plate (p=0.58); col: -3.1% across plate (p=0.18)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.44)
+  [PASS] spatial_clusters: no spatial clustering beyond edge/gradient (Moran I=0.14, p=0.027)
+  [PASS] hot_spot: no localised patch (strongest window near H07: -6.6%, p=0.13)
+  [FAIL] randomisation_position: conditions are not spread evenly across: column (V=0.46, p=0.001), edge/interior (V=0.57, p=0.001)
+  [WARN] randomisation_clustering: 22% of neighbouring wells share a condition vs 9% expected by chance (p=0.001) - conditions are clustered / blocked
+  [FAIL] control_placement: 100% of control wells sit on the outer ring, where edge effects are worst - they cannot report on the interior; all 'neg' controls are in a single column; all 'pos' controls are in a single column; neg and pos controls occupy different cols (p=0.00014) - the assay window is confounded with position
+  [PASS] control_quality: Z'=0.82, robust Z'=0.82
+  [FAIL] confounding: positional artefacts are present AND conditions are arranged non-randomly: treatment effects cannot be separated from position. Re-randomise before trusting any condition comparison.
+  What to do:
+   - Edge effect (-9%): keep the outer ring free of samples AND controls - fill it with water/media - or use a humidity chamber / breathable seal and let the plate equilibrate to room temperature before incubating. If edge wells must be used, spread every condition evenly over edge and interior.
+   - The condition layout is not random: use the suggested layout below (balanced across rows, columns, quadrants and edge, with replicates kept apart). Generate a fresh layout for each plate.
+   - Controls: spread pos and neg controls over several rows and columns, interleaved with samples and not only on the outer ring, so they can report - and correct for - position effects.
+   - Note: the design has too many wells to leave the outer ring empty; the suggested layout spreads each condition across the edge instead.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 16 controls are spread across the plate

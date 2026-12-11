@@ -1,0 +1,18 @@
+Plate 'sim384_random_interleave': 384-well (16x24), 384 wells with data -> FAIL
+-------------------------------------------------------------------------------
+  [PASS] edge_effect: no edge effect (edge +2.5% vs interior, d=+0.33, p=0.098)
+  [PASS] gradient: no linear drift - row: -1.1% across plate (p=0.4); col: -0.2% across plate (p=0.88)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [FAIL] interleave: interleaved sub-grids differ (eps2=0.46, p=1.7e-30): odd row/odd col wells run 11.2% above odd row/even col wells - typical of a 96-tip head stamping a 384 plate or alternate-tip errors
+  [PASS] spatial_clusters: no spatial clustering beyond edge/gradient (Moran I=-0.14, p=1)
+  [PASS] hot_spot: no localised patch (strongest window near E07: +6.1%, p=0.99)
+  [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+  [PASS] randomisation_clustering: same-condition wells touch about as often as chance (5% of neighbour pairs, p=0.51)
+  [PASS] control_placement: 32 controls are spread across the plate
+  [PASS] control_quality: Z'=0.75, robust Z'=0.78
+  What to do:
+   - Interleaved sub-grids differ: check tip alignment when stamping 96 -> 384 (or alternate-tip dispensing) and randomise which sub-grid receives which condition.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 32 controls are spread across the plate

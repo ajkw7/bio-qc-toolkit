@@ -1,0 +1,9 @@
+platelint
+Copyright 2026 ajkw7
+
+This product includes software developed by ajkw7
+(https://github.com/ajkw7/platelint).
+
+Note: Example datasets under data/public/ are unmodified example plates
+from GPL-3 R packages (bioassays, plater) and remain subject to their
+original GPL-3 license (see data/public/README.md).

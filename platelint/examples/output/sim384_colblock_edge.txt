@@ -1,0 +1,23 @@
+Plate 'sim384_colblock_edge': 384-well (16x24), 384 wells with data -> FAIL
+---------------------------------------------------------------------------
+  [FAIL] edge_effect: edge wells read 11.6% lower than interior (d=-2.43, p=2.4e-19)
+  [PASS] gradient: no linear drift - row: +0.1% across plate (p=0.94); col: -1.1% across plate (p=0.27)
+  [PASS] row_col_effect: no row/column structure beyond the linear trend
+  [PASS] interleave: 4 interleaved sub-grids agree (eps2=0.00, p=0.68)
+  [WARN] spatial_clusters: neighbouring wells are correlated after removing edge and linear trend (Moran I=0.24, p=0.001) - patches, hot spots or curved gradients
+  [FAIL] hot_spot: localised patch around C01: neighbouring wells read 14.1% higher than expected (d=+2.62, p=0.001)
+  [FAIL] randomisation_position: conditions are not spread evenly across: column (V=0.85, p=0.001), edge/interior (V=0.53, p=0.001)
+  [FAIL] randomisation_clustering: 61% of neighbouring wells share a condition vs 5% expected by chance (p=0.001) - conditions are clustered / blocked
+  [FAIL] control_placement: all 'neg' controls are in a single column; all 'pos' controls are in a single column; neg and pos controls occupy different cols (p=2.9e-08) - the assay window is confounded with position
+  [PASS] control_quality: Z'=0.77, robust Z'=0.78
+  [FAIL] confounding: positional artefacts are present AND conditions are arranged non-randomly: treatment effects cannot be separated from position. Re-randomise before trusting any condition comparison.
+  What to do:
+   - Edge effect (-12%): keep the outer ring free of samples AND controls - fill it with water/media - or use a humidity chamber / breathable seal and let the plate equilibrate to room temperature before incubating. If edge wells must be used, spread every condition evenly over edge and interior.
+   - Hot spot near C01: look for a bubble, uneven cell seeding, a thermal block hot spot or a reader-optics artefact there; repeat that region on a fresh plate before trusting it.
+   - The condition layout is not random: use the suggested layout below (balanced across rows, columns, quadrants and edge, with replicates kept apart). Generate a fresh layout for each plate.
+   - Controls: spread pos and neg controls over several rows and columns, interleaved with samples and not only on the outer ring, so they can report - and correct for - position effects.
+   - Note: the design has too many wells to leave the outer ring empty; the suggested layout spreads each condition across the edge instead.
+  Suggested layout re-checked:
+   [PASS] randomisation_position: conditions are spread across rows, columns and edge/interior as chance would
+   [PASS] randomisation_clustering: same-condition wells touch about as often as chance (0% of neighbour pairs, p=1)
+   [PASS] control_placement: 32 controls are spread across the plate
