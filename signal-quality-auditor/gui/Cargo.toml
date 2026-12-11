@@ -1,0 +1,18 @@
+[package]
+name = "sqa-gui"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Desktop app for the signal quality auditor (talks to `python -m sqa gui-bridge`)"
+publish = false
+
+[[bin]]
+name = "sqa-gui"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
