@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = [
     "GEOparse>=2.0.4",
+    "six",  # imported by GEOparse 2.0.4 but not declared in its metadata
     "pandas>=2.0",
     "numpy",
     "scipy>=1.9",

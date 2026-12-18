@@ -71,7 +71,9 @@ fn at<'a>(n: roxmltree::Node<'a, 'a>, k: &str) -> Option<&'a str> {
 }
 
 fn fnum(n: roxmltree::Node, k: &str) -> Option<f64> {
-    at(n, k).and_then(|s| s.parse().ok())
+    at(n, k)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
 }
 
 fn first_num(n: roxmltree::Node, ks: &[&str]) -> Option<f64> {
@@ -332,7 +334,7 @@ pub fn parse_report(text: &str) -> Result<ReportData> {
         let mut i = 0;
         while i < v.len() {
             let mut j = i;
-            while j + 1 < v.len() && v[j + 1].resnum - v[j].resnum <= 2 {
+            while j + 1 < v.len() && v[j + 1].resnum.saturating_sub(v[j].resnum) <= 2 {
                 j += 1;
             }
             if j > i {
@@ -474,6 +476,9 @@ fn is_water(res: &str) -> bool {
     ["HOH", "WAT", "DOD", "H2O"].contains(&res)
 }
 
+/// Splits one mmCIF line into values. A quote only closes when followed by whitespace or the end
+/// of the line, so `'O5'' ` style names and values with embedded quotes survive; `#` starts a
+/// comment at the beginning of a token.
 fn cif_tokens(line: &str) -> Vec<String> {
     let mut out = vec![];
     let bytes = line.as_bytes();
@@ -489,7 +494,9 @@ fn cif_tokens(line: &str) -> Vec<String> {
             let q = bytes[i];
             i += 1;
             let start = i;
-            while i < bytes.len() && bytes[i] != q {
+            while i < bytes.len()
+                && !(bytes[i] == q && bytes.get(i + 1).is_none_or(|c| c.is_ascii_whitespace()))
+            {
                 i += 1;
             }
             out.push(line[start..i].to_string());
@@ -507,6 +514,62 @@ fn cif_tokens(line: &str) -> Vec<String> {
     out
 }
 
+/// True for a line that starts a new CIF construct (and so ends the current loop's values).
+fn cif_ends_loop(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('_')
+        || t.eq_ignore_ascii_case("loop_")
+        || t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data_"))
+        || t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("save_"))
+}
+
+/// Streams the values of a CIF `loop_` body starting at `lines[start]`, calling `row` with each
+/// complete row of `ncols` values. Rows may wrap over several lines and values may be `;` text
+/// fields spanning lines. Returns the index of the first line after the loop.
+fn cif_loop_rows(
+    lines: &[&str],
+    start: usize,
+    ncols: usize,
+    mut row: impl FnMut(&[String]),
+) -> usize {
+    let mut cur: Vec<String> = Vec::with_capacity(ncols);
+    let mut text: Option<String> = None;
+    let mut j = start;
+    let mut push = |v: String, cur: &mut Vec<String>| {
+        cur.push(v);
+        if cur.len() == ncols {
+            row(cur);
+            cur.clear();
+        }
+    };
+    while j < lines.len() {
+        let line = lines[j];
+        if let Some(buf) = text.as_mut() {
+            if let Some(rest) = line.strip_prefix(';') {
+                let v = buf.trim_end_matches('\n').to_string();
+                text = None;
+                push(v, &mut cur);
+                for t in cif_tokens(rest) {
+                    push(t, &mut cur);
+                }
+            } else {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        } else if let Some(rest) = line.strip_prefix(';') {
+            text = Some(format!("{rest}\n"));
+        } else if cif_ends_loop(line) {
+            break;
+        } else {
+            for t in cif_tokens(line) {
+                push(t, &mut cur);
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
 fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
     let mut atoms = vec![];
     let mut models: BTreeSet<String> = BTreeSet::new();
@@ -514,7 +577,7 @@ fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].trim() == "loop_" {
+        if lines[i].trim().eq_ignore_ascii_case("loop_") {
             let mut j = i + 1;
             let mut cols: Vec<String> = vec![];
             while j < lines.len() && lines[j].trim_start().starts_with('_') {
@@ -537,21 +600,7 @@ fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
                 let i_z = col(&["_atom_site.Cartn_z"]);
                 let i_b = col(&["_atom_site.B_iso_or_equiv"]);
                 let i_mod = col(&["_atom_site.pdbx_PDB_model_num"]);
-                while j < lines.len() {
-                    let tr = lines[j].trim();
-                    if tr.is_empty()
-                        || tr.starts_with('#')
-                        || tr == "loop_"
-                        || tr.starts_with("data_")
-                        || tr.starts_with('_')
-                    {
-                        break;
-                    }
-                    let tok = cif_tokens(lines[j]);
-                    j += 1;
-                    if tok.len() < cols.len() {
-                        continue;
-                    }
+                cif_loop_rows(&lines, j, cols.len(), |tok| {
                     let get = |idx: Option<usize>| {
                         idx.and_then(|k| tok.get(k))
                             .map(|s| s.as_str())
@@ -568,22 +617,22 @@ fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
                         first_model = Some(mod_str.to_string());
                     }
                     if first_model.as_deref() != Some(mod_str) {
-                        continue;
+                        return;
                     }
                     let alt = get(i_alt);
                     if alt != "." && alt != "?" && alt != "A" {
-                        continue;
+                        return;
                     }
                     let res = get(i_comp);
                     if is_water(res) {
-                        continue;
+                        return;
                     }
                     let (Some(x), Some(y), Some(z)) = (
-                        get(i_x).parse::<f64>().ok(),
-                        get(i_y).parse::<f64>().ok(),
-                        get(i_z).parse::<f64>().ok(),
+                        get(i_x).parse::<f64>().ok().filter(|v| v.is_finite()),
+                        get(i_y).parse::<f64>().ok().filter(|v| v.is_finite()),
+                        get(i_z).parse::<f64>().ok().filter(|v| v.is_finite()),
                     ) else {
-                        continue;
+                        return;
                     };
                     let name = get(i_atom).to_string();
                     let el_raw = get(i_el);
@@ -609,11 +658,15 @@ fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
                         icode,
                         el: el.to_uppercase(),
                         p: [x, y, z],
-                        b: get(i_b).parse().unwrap_or(0.0),
+                        b: get(i_b)
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0),
                         is_het: get(i_grp) == "HETATM",
                         parent: None,
                     });
-                }
+                });
                 break;
             }
             i = j;
@@ -649,11 +702,16 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
         if alt != " " && alt != "A" {
             continue;
         }
-        let res = l[17..20].trim().to_string();
+        let (Some(res_s), Some(name_s), Some(chain_s), Some(seq_s)) =
+            (l.get(17..20), l.get(12..16), l.get(21..22), l.get(22..26))
+        else {
+            continue;
+        };
+        let res = res_s.trim().to_string();
         if is_water(&res) {
             continue;
         }
-        let name = l[12..16].trim().to_string();
+        let name = name_s.trim().to_string();
         let el = l
             .get(76..78)
             .map(|s| s.trim().to_string())
@@ -664,7 +722,11 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
                     .map(|c| c.to_string())
                     .unwrap_or_default()
             });
-        let f = |a: usize, b: usize| l[a..b].trim().parse::<f64>().ok();
+        let f = |a: usize, b: usize| {
+            l.get(a..b)
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
         let (Some(x), Some(y), Some(z)) = (f(30, 38), f(38, 46), f(46, 54)) else {
             continue;
         };
@@ -672,13 +734,14 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
         atoms.push(Atom {
             name,
             res,
-            chain: l[21..22].to_string(),
-            seq: l[22..26].trim().parse().unwrap_or(0),
+            chain: chain_s.to_string(),
+            seq: seq_s.trim().parse().unwrap_or(0),
             icode,
             el: el.to_uppercase(),
             p: [x, y, z],
             b: l.get(60..66)
-                .and_then(|s| s.trim().parse().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
                 .unwrap_or(0.0),
             is_het,
             parent: None,
@@ -744,9 +807,18 @@ pub fn screen_coords(text: &str) -> CoordScreen {
             let (kx, ky, kz) = key(&atoms[i].p);
             let mut out = vec![];
             for dx in -1..=1 {
+                let Some(nx) = kx.checked_add(dx) else {
+                    continue;
+                };
                 for dy in -1..=1 {
+                    let Some(ny) = ky.checked_add(dy) else {
+                        continue;
+                    };
                     for dz in -1..=1 {
-                        if let Some(c) = grid.get(&(kx + dx, ky + dy, kz + dz)) {
+                        let Some(nz) = kz.checked_add(dz) else {
+                            continue;
+                        };
+                        if let Some(c) = grid.get(&(nx, ny, nz)) {
                             out.extend(c.iter().cloned().filter(|&j| j > i));
                         }
                     }
@@ -760,9 +832,18 @@ pub fn screen_coords(text: &str) -> CoordScreen {
             let (kx, ky, kz) = key(&atoms[i].p);
             let mut best: Option<(f64, usize)> = None;
             for dx in -1..=1 {
+                let Some(nx) = kx.checked_add(dx) else {
+                    continue;
+                };
                 for dy in -1..=1 {
+                    let Some(ny) = ky.checked_add(dy) else {
+                        continue;
+                    };
                     for dz in -1..=1 {
-                        if let Some(c) = grid.get(&(kx + dx, ky + dy, kz + dz)) {
+                        let Some(nz) = kz.checked_add(dz) else {
+                            continue;
+                        };
+                        if let Some(c) = grid.get(&(nx, ny, nz)) {
                             for &j in c {
                                 if !atoms[j].is_h() {
                                     let d = dist(&atoms[i], &atoms[j]);
@@ -799,7 +880,7 @@ pub fn screen_coords(text: &str) -> CoordScreen {
                 && a.chain == b.chain
                 && a.icode.is_empty()
                 && b.icode.is_empty()
-                && (a.seq - b.seq).abs() == 1
+                && a.seq.abs_diff(b.seq) == 1
                 && is_bb(a, &atoms)
                 && is_bb(b, &atoms)
             {
@@ -855,7 +936,7 @@ pub fn screen_coords(text: &str) -> CoordScreen {
             }
         }
     }
-    clashes.sort_by(|x, y| y.overlap.partial_cmp(&x.overlap).unwrap());
+    clashes.sort_by(|x, y| y.overlap.total_cmp(&x.overlap));
     let clashscore = if has_h && !atoms.is_empty() {
         Some(clashes.len() as f64 * 1000.0 / atoms.len() as f64)
     } else {
@@ -919,6 +1000,11 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
     let mut tsv = vec!["chain\tresnum\ticode\tresname\tkind\tscore\tseverity\treasons".to_string()];
     if let Some(rp) = &o.report {
         let d = parse_report(&read_text(rp)?)?;
+        if d.entry.is_empty() && d.nres == 0 {
+            bail!(
+                "{rp} does not look like a wwPDB validation report (no <Entry> values and no residue records)"
+            );
+        }
         let shown: Vec<&ResFlag> = d.flags.iter().filter(|f| f.score >= o.min_score).collect();
         for f in &shown {
             tsv.push(format!(
@@ -935,8 +1021,8 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
         }
         let (py, cx) = selections(&d, o.min_score);
         if print_stdout {
-            println!("== entry-level ==");
-            println!(
+            outln!("== entry-level ==");
+            outln!(
                 "{}",
                 if d.entry.is_empty() {
                     "(no <Entry> element found)".to_string()
@@ -945,9 +1031,9 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                 }
             );
             for w in &d.warnings {
-                println!("  ! {w}");
+                outln!("  ! {w}");
             }
-            println!(
+            outln!(
                 "\n== residues ({} modelled{}) ==",
                 d.nres,
                 if d.nmodels > 1 {
@@ -960,7 +1046,7 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                 shown.iter().filter(|f| sev(f.score) == "HIGH").count(),
                 shown.iter().filter(|f| sev(f.score) == "MEDIUM").count(),
             );
-            println!(
+            outln!(
                 "{} flagged (score >= {}): {h} high, {m} medium, {} low",
                 shown.len(),
                 o.min_score,
@@ -974,7 +1060,7 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                     .then(a.resnum.cmp(&b.resnum))
             });
             for f in sorted.iter().take(40) {
-                println!(
+                outln!(
                     "  {}{}{} {:<3} {:<6} {:<6} {}",
                     f.chain,
                     f.resnum,
@@ -986,32 +1072,37 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                 );
             }
             if sorted.len() > 40 {
-                println!("  ... {} more (see --out table)", sorted.len() - 40);
+                outln!("  ... {} more (see --out table)", sorted.len() - 40);
             }
             let lig = d.flags.iter().filter(|f| f.ligand && f.score >= 2).count();
             if lig > 0 {
-                println!(
+                outln!(
                     "\n== ligands == {lig} flagged ligand(s); check density and restraint geometry before trusting the pose"
                 );
             }
-            println!("\n== suspicious regions (>= 2 flagged residues within 1 of each other) ==");
+            outln!("\n== suspicious regions (>= 2 flagged residues within 1 of each other) ==");
             if d.regions.is_empty() {
-                println!("  none");
+                outln!("  none");
             }
             for r in &d.regions {
-                println!(
+                outln!(
                     "  chain {} {}-{}: {} residues, total score {}; {}",
-                    r.chain, r.from, r.to, r.n, r.score, r.summary
+                    r.chain,
+                    r.from,
+                    r.to,
+                    r.n,
+                    r.score,
+                    r.summary
                 );
             }
             if !py.is_empty() {
-                println!("\n-- PyMOL --");
+                outln!("\n-- PyMOL --");
                 for l in &py {
-                    println!("{l}");
+                    outln!("{l}");
                 }
-                println!("-- ChimeraX --");
+                outln!("-- ChimeraX --");
                 for l in &cx {
-                    println!("{l}");
+                    outln!("{l}");
                 }
             }
         }
@@ -1025,7 +1116,7 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
             }
             write_output(path, &s)?;
             if print_stdout && path != "-" {
-                println!("PyMOL script written to {path}");
+                outln!("PyMOL script written to {path}");
             }
         }
         data = Some(d);
@@ -1033,8 +1124,11 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
     let cs = match &o.coords {
         Some(cp) => {
             let c = screen_coords(&read_text(cp)?);
+            if c.natoms == 0 {
+                bail!("no ATOM/HETATM (PDB) or _atom_site (mmCIF) records could be read from {cp}");
+            }
             if print_stdout {
-                println!(
+                outln!(
                     "\n== coordinate-only check ({} atoms{}, hydrogens {}) ==",
                     c.natoms,
                     if c.models_in_file > 1 {
@@ -1048,7 +1142,7 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                         "absent: heavy-atom pairs < 2.2 A only"
                     }
                 );
-                println!(
+                outln!(
                     "{} clashing atom pairs{}",
                     c.clashes.len(),
                     c.clashscore
@@ -1056,14 +1150,14 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
                         .unwrap_or_default()
                 );
                 for x in c.clashes.iter().take(15) {
-                    println!("  {:<18} -- {:<18} overlap {:.2} A", x.a, x.b, x.overlap);
+                    outln!("  {:<18} -- {:<18} overlap {:.2} A", x.a, x.b, x.overlap);
                 }
                 for h in c.high_b.iter().take(10) {
-                    println!("  high B: {h}");
+                    outln!("  high B: {h}");
                 }
-                println!("{} residues with B-factor outlier", c.high_b.len());
+                outln!("{} residues with B-factor outlier", c.high_b.len());
                 if !c.has_h {
-                    println!(
+                    outln!(
                         "note: no hydrogens in this file; add them (e.g. with reduce) for a MolProbity-style clash screen."
                     );
                 }
@@ -1092,13 +1186,13 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
         };
         write_output(out, &content)?;
         if print_stdout && out != "-" {
-            println!("table written to {out}");
+            outln!("table written to {out}");
         }
     }
     if let Some(out) = &o.html {
         write_output(out, &html(data.as_ref(), cs.as_ref(), o.min_score))?;
         if print_stdout && out != "-" {
-            println!("HTML report written to {out}");
+            outln!("HTML report written to {out}");
         }
     }
     if let Some(out) = &o.json {
@@ -1112,7 +1206,7 @@ pub fn run(o: Opts) -> Result<(Option<ReportData>, Option<CoordScreen>)> {
         });
         write_output(out, &serde_json::to_string_pretty(&v)?)?;
         if print_stdout && out != "-" {
-            println!("JSON written to {out}");
+            outln!("JSON written to {out}");
         }
     }
     Ok((data, cs))
@@ -1153,7 +1247,7 @@ fn html(d: Option<&ReportData>, c: Option<&CoordScreen>, min_score: u32) -> Stri
             b += &residue_strip(
                 &ch_ticks
                     .into_iter()
-                    .map(|(k, (lo, hi, t))| (k, lo - 2, hi + 2, t))
+                    .map(|(k, (lo, hi, t))| (k, lo.saturating_sub(2), hi.saturating_add(2), t))
                     .collect::<Vec<_>>(),
             );
         }
@@ -1439,6 +1533,56 @@ HETATM C1 LIG A 200 ? . C 1.4 0.0 0.0 20.0 1
     }
 
     #[test]
+    fn mmcif_wrapped_rows_text_fields_and_quotes() {
+        let head = "\
+data_test
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.label_alt_id
+_atom_site.type_symbol
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+_atom_site.note
+";
+        // Same two overlapping atoms written three ways must give identical results.
+        let one_line = format!(
+            "{head}ATOM CA ALA A 10 ? . C 0.0 0.0 0.0 20.0 1 x\nHETATM C1 LIG A 200 ? . C 1.4 0.0 0.0 20.0 1 y\n#\n"
+        );
+        let wrapped = format!(
+            "{head}ATOM CA ALA A 10 ? .\n  C 0.0 0.0 0.0\n  20.0 1 x\n# comment inside the loop\n\nHETATM C1 LIG A 200 ? . C 1.4\n0.0 0.0 20.0 1 y\n"
+        );
+        let text_field = format!(
+            "{head}ATOM CA ALA A 10 ? . C 0.0 0.0 0.0 20.0 1\n;first line\nsecond line with 'quotes' and _underscores\n;\nHETATM C1 LIG A 200 ? . C 1.4 0.0 0.0 20.0 1\n;note\n;\ndata_next\n"
+        );
+        for (name, cif) in [
+            ("one_line", &one_line),
+            ("wrapped", &wrapped),
+            ("text_field", &text_field),
+        ] {
+            let c = screen_coords(cif);
+            assert_eq!(c.natoms, 2, "{name}");
+            assert_eq!(c.clashes.len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn cif_tokens_quote_rules() {
+        assert_eq!(cif_tokens("A \"O5'\" 1.0"), ["A", "O5'", "1.0"]);
+        assert_eq!(cif_tokens("'C1'' x"), ["C1'", "x"]);
+        assert_eq!(cif_tokens("'it's here' 2"), ["it's here", "2"]);
+        assert_eq!(cif_tokens("a#b # comment"), ["a#b"]);
+        assert_eq!(cif_tokens("'unterminated"), ["unterminated"]);
+    }
+
+    #[test]
     fn coords_only_writes_tsv_and_html_high_b() {
         let d = fixtures("coords_out");
         let tsv_p = format!("{d}/coords.tsv");
@@ -1459,5 +1603,35 @@ HETATM C1 LIG A 200 ? . C 1.4 0.0 0.0 20.0 1
         assert!(tsv_s.contains("HIGH_B\t"));
         let html_s = std::fs::read_to_string(&html_p).unwrap();
         assert!(html_s.contains("High B-factor residues"));
+    }
+
+    #[test]
+    fn pdb_and_mmcif_handle_non_ascii_and_non_finite_coords_without_panicking() {
+        // Multi-byte UTF-8 in fixed-column fields would panic on raw byte slicing.
+        let non_ascii = "ATOM      1  CA  ALé A  10       0.000   0.000   0.000  1.00 20.00           C\n\
+                         ATOM      2  CA  GLY A  11         NaN   0.000   0.000  1.00   NaN           C\n\
+                         ATOM      3  CA  VAL A  12     1.0e200   0.000   0.000  1.00 20.00           C\n";
+        let c = screen_coords(non_ascii);
+        assert_eq!(c.natoms, 1);
+
+        let cif = "\
+data_test
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.type_symbol
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+ATOM CA ALA A 10 C NaN 0.0 0.0 NaN
+ATOM CA GLY A 11 C 1e200 0.0 0.0 20.0
+ATOM CA VAL A 12 C 0.0 0.0 0.0 20.0
+";
+        let c2 = screen_coords(cif);
+        assert_eq!(c2.natoms, 2);
     }
 }

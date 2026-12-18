@@ -72,9 +72,9 @@ def _smooth_surface(used_rc: np.ndarray, resid: np.ndarray, all_rc: np.ndarray, 
 
 
 def correct_plate(d: pd.DataFrame, results, ctx, th: Thresholds, force: bool = False,
-                  fmt: PlateFormat | None = None):
+                  fmt: PlateFormat | None = None, plate_id: str | None = None):
     """Returns (corrected frame, CorrectionInfo) for one prepared plate."""
-    pid = str(d["plate_id"].iloc[0])
+    pid = str(d["plate_id"].iloc[0]) if len(d) > 0 else (plate_id or "plate")
     if fmt is None and len(d) > 0:
         fmt = infer_format(int(d["row"].max()), int(d["col"].max()))
     info = CorrectionInfo(pid)
@@ -180,7 +180,12 @@ def correct_positional(df: pd.DataFrame, size: int | None = None, thresholds: Th
     frames, infos = [], []
     for pid, (d, fmt) in prepare(df, size).items():
         results, ctx = check_plate(d, th, fmt)
-        out, info = correct_plate(d, results, ctx, th, force, fmt=fmt)
+        out, info = correct_plate(d, results, ctx, th, force, fmt=fmt, plate_id=pid)
         frames.append(out)
         infos.append(info)
+    if not frames:
+        empty = df.copy()
+        empty["value_raw"] = pd.Series(dtype=float)
+        empty["correction"] = pd.Series(dtype=float)
+        return empty, infos
     return pd.concat(frames, ignore_index=True), infos

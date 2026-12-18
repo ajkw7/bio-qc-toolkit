@@ -54,6 +54,9 @@ pub fn legend(items: &[(usize, String)]) -> String {
 }
 
 fn nice_ticks(lo: f64, hi: f64, n: usize) -> Vec<f64> {
+    if !lo.is_finite() || !hi.is_finite() || n == 0 {
+        return vec![];
+    }
     let span = (hi - lo).max(1e-12);
     let raw = span / n as f64;
     let mag = 10f64.powf(raw.log10().floor());
@@ -62,11 +65,19 @@ fn nice_ticks(lo: f64, hi: f64, n: usize) -> Vec<f64> {
         .map(|m| m * mag)
         .find(|s| *s >= raw)
         .unwrap_or(raw);
+    if !step.is_finite() || step <= 0.0 {
+        return vec![];
+    }
     let mut t = (lo / step).ceil() * step;
     let mut v = vec![];
-    while t <= hi + 1e-9 {
+    let limit = n.saturating_mul(4).saturating_add(16);
+    while t <= hi + 1e-9 && v.len() < limit {
         v.push(t);
-        t += step;
+        let next = t + step;
+        if next <= t {
+            break;
+        }
+        t = next;
     }
     v
 }
@@ -93,7 +104,7 @@ pub fn scatter(pts: &[SPoint], xlabel: &str, ylabel: &str) -> String {
         y0 = y0.min(p.y);
         y1 = y1.max(p.y);
     }
-    if !x0.is_finite() {
+    if !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
         return String::new();
     }
     let (px, py) = ((x1 - x0).max(1e-9) * 0.06, (y1 - y0).max(1e-9) * 0.06);
@@ -292,7 +303,8 @@ pub fn residue_strip(chains: &[(String, i64, i64, Vec<Tick>)]) -> String {
     );
     for (i, (ch, lo, hi, ticks)) in chains.iter().enumerate() {
         let y = 22.0 + rowh * i as f64 + 24.0;
-        let sx = |p: i64| l + (p - lo) as f64 / ((hi - lo).max(1)) as f64 * (w - l - r);
+        let span = ((*hi as f64) - (*lo as f64)).max(1.0);
+        let sx = |p: i64| l + (p as f64 - *lo as f64) / span * (w - l - r);
         s += &format!(
             "<text x=\"4\" y=\"{y}\">chain {}</text><line class=\"ax\" x1=\"{l}\" x2=\"{}\" y1=\"{y}\" y2=\"{y}\"/>",
             esc(ch),
@@ -319,4 +331,17 @@ pub fn residue_strip(chains: &[(String, i64, i64, Vec<Tick>)]) -> String {
         }
     }
     s + "</svg>"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nice_ticks_terminates_on_large_offset_and_non_finite() {
+        let t1 = nice_ticks(1e16, 1e16 + 10.0, 6);
+        assert!(t1.len() <= 40);
+        assert!(nice_ticks(f64::NAN, 1.0, 5).is_empty());
+        assert!(nice_ticks(0.0, f64::INFINITY, 5).is_empty());
+    }
 }

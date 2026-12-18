@@ -81,7 +81,10 @@ def assign_groups(meta: pd.DataFrame, spec: MethodsSpec, log: AmbiguityLog) -> p
         text = str(label)
         if text.startswith("regex:"):
             pat = text[6:]
-            mask = raw.str.contains(pat, case=False, regex=True, na=False)
+            try:
+                mask = raw.str.contains(pat, case=False, regex=True, na=False)
+            except re.error as exc:
+                raise ReproError(f"Invalid {which} regex {pat!r} in field '{col}': {exc}") from exc
             if mask.any():
                 return mask
             raise ReproError(f"No sample matches {which} regex {pat!r} in field '{col}'. Observed values: {sorted(set(raw))[:15]}")
@@ -254,11 +257,12 @@ def build_design(meta, labels: pd.Series, covariates, paired_by, log: AmbiguityL
     for col in cov_cols.values():
         s = meta.loc[labels.index, col]
         num = pd.to_numeric(s, errors="coerce")
-        if num.notna().all():
-            if num.nunique() < 2:
+        if np.isfinite(num).all():
+            std = float(num.std(ddof=0))
+            if num.nunique() < 2 or not np.isfinite(std) or std == 0.0:
                 log.add("groups", f"Covariate '{col}' is constant in the analysed samples.", "Ignored it.", "low", "statistics.covariates", "data")
                 continue
-            block = ((num - num.mean()) / num.std(ddof=0)).to_frame(col)
+            block = ((num - num.mean()) / std).to_frame(col)
         else:
             raw_cat = s.astype(str)
             norm_cat = raw_cat.map(_norm)

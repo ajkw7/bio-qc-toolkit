@@ -296,8 +296,17 @@ fn lm_w(x: &[f64], y: &[f64], w: Option<&[f64]>, p0: P, bd: &Bounds) -> Fit {
     let mut se = None;
     if n > nfree {
         let (a, _) = normal_eq_w(&p, x, y, w, &bd.free);
-        let sv = a.singular_values();
-        if sv.min() > 0.0
+        // nalgebra's SVD has no iteration cap by default and never returns on NaN/inf input
+        // (e.g. a fit that ran off to astronomically large asymptotes), so guard and bound it.
+        let sv = if a.iter().all(|v| v.is_finite()) {
+            a.clone()
+                .try_svd(false, false, f64::EPSILON, 1000)
+                .map(|s| s.singular_values)
+        } else {
+            None
+        };
+        if let Some(sv) = sv
+            && sv.min() > 0.0
             && sv.max() / sv.min() < 1e12
             && let Some(inv) = a.try_inverse()
         {
@@ -397,7 +406,7 @@ fn fit_multistart(
     loss: Loss,
 ) -> (Vec<Fit>, Fit) {
     let mut pos_xs: Vec<f64> = x.iter().copied().filter(|v| v.is_finite()).collect();
-    pos_xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    pos_xs.sort_by(|a, b| a.total_cmp(b));
     let (xmin, xmax) = (pos_xs[0], pos_xs[pos_xs.len() - 1]);
     let (ymin, ymax) = (
         y.iter().cloned().fold(f64::INFINITY, f64::min),
@@ -432,7 +441,7 @@ fn fit_multistart(
         }
     }
     let mut ols_fits: Vec<Fit> = starts.into_iter().map(|s| lm(x, y, s, bd)).collect();
-    ols_fits.sort_by(|a, b| a.sse.partial_cmp(&b.sse).unwrap());
+    ols_fits.sort_by(|a, b| a.sse.total_cmp(&b.sse));
     match loss {
         Loss::Ols => {
             let best = ols_fits[0].clone();
@@ -455,7 +464,7 @@ fn fit_multistart(
                     (f, obj)
                 })
                 .collect();
-            refined.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            refined.sort_by(|a, b| a.1.total_cmp(&b.1));
             let best = refined[0].0.clone();
             let all_fits: Vec<Fit> = refined.into_iter().map(|(f, _)| f).collect();
             (all_fits, best)
@@ -493,7 +502,7 @@ fn bootstrap(x: &[f64], y: &[f64], best: &Fit, bd: &Bounds, nboot: usize) -> Vec
         }
         let b = cands
             .into_iter()
-            .min_by(|a, b| a.sse.partial_cmp(&b.sse).unwrap())
+            .min_by(|a, b| a.sse.total_cmp(&b.sse))
             .unwrap();
         out.push(b.p[0]);
     }
@@ -541,7 +550,7 @@ pub fn analyze(conc: &[f64], resp: &[f64], cfg: &Cfg) -> Analysis {
         })
         .collect();
     let mut pos_dx: Vec<f64> = x.iter().copied().filter(|v| v.is_finite()).collect();
-    pos_dx.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    pos_dx.sort_by(|a, b| a.total_cmp(b));
     pos_dx.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let pos_distinct = pos_dx.len();
     let has_zero = x.contains(&f64::NEG_INFINITY);
@@ -700,35 +709,37 @@ pub fn analyze(conc: &[f64], resp: &[f64], cfg: &Cfg) -> Analysis {
         ));
     }
 
-    // uncertainty: Wald and bootstrap
-    let mut ci_wald = None;
-    if let Some(se) = best.se {
+    // uncertainty: Wald and bootstrap (computed in log10 space to avoid 0/inf -> NaN)
+    let finite_pair = |a: f64, b: f64| (a.is_finite() && b.is_finite()).then_some((a, b));
+    let ci_wald_log = best.se.map(|se| {
         let half = tq(n - nfree) * se[0];
-        ci_wald = Some((10f64.powf(c - half), 10f64.powf(c + half)));
-    }
-    let mut boot_ci = None;
+        (c - half, c + half)
+    });
+    let ci_wald = ci_wald_log.and_then(|(l, h_ci)| finite_pair(10f64.powf(l), 10f64.powf(h_ci)));
+    let mut boot_ci_log = None;
     let mut boot_out = None;
     if cfg.boot > 0 {
         let mut d = bootstrap(&x, &y_work, &best, &bd, cfg.boot);
-        d.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        d.sort_by(|a, b| a.total_cmp(b));
         let (lo, hi) = (pct(&d, 0.025), pct(&d, 0.975));
-        boot_ci = Some((10f64.powf(lo), 10f64.powf(hi)));
+        boot_ci_log = Some((lo, hi));
         boot_out =
             Some(d.iter().filter(|&&v| v < xmin || v > xmax).count() as f64 / d.len() as f64);
     }
     // Scale the conservative union of Wald and bootstrap intervals BEFORE gating
-    let scaled_ci = match (boot_ci, ci_wald) {
+    let scaled_ci_log = match (boot_ci_log, ci_wald_log) {
         (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
         (a, b) => a.or(b),
     }
-    .map(|(lo, hi)| {
-        let (l, h_ci) = (lo.log10(), hi.log10());
+    .map(|(l, h_ci)| {
         let (m, half) = ((l + h_ci) / 2.0, (h_ci - l) / 2.0 * cfg.ci_scale);
-        (10f64.powf(m - half), 10f64.powf(m + half))
+        (m - half, m + half)
     });
-    let width = scaled_ci.map(|(lo, hi)| hi.log10() - lo.log10());
+    let width = scaled_ci_log.map(|(l, h_ci)| h_ci - l);
+    let scaled_ci =
+        scaled_ci_log.and_then(|(l, h_ci)| finite_pair(10f64.powf(l), 10f64.powf(h_ci)));
     match width {
-        Some(w) if w > cfg.ci_fatal => reasons.push((Sev::Fatal, format!("IC50 95% CI spans {:.1}-fold ({:.2} log10 units)", 10f64.powf(w), w))),
+        Some(w) if !w.is_finite() || w > cfg.ci_fatal => reasons.push((Sev::Fatal, format!("IC50 95% CI spans {:.1}-fold ({:.2} log10 units)", 10f64.powf(w), w))),
         Some(w) if w > cfg.ci_warn => reasons.push((Sev::Warn, format!("wide IC50 95% CI ({:.1}-fold)", 10f64.powf(w)))),
         None => reasons.push((Sev::Fatal, "parameter uncertainty cannot be estimated (fit is degenerate or has no spare degrees of freedom)".into())),
         _ => {}
@@ -1002,9 +1013,14 @@ fn load_curves_inner(o: &Opts) -> Result<Loaded> {
                     .collect::<Vec<_>>()
                     .join("|")
             };
+            let y = if lfc { 2f64.powf(v) } else { v };
+            if !y.is_finite() {
+                dropped += 1;
+                continue;
+            }
             let e = groups.entry(key).or_default();
             e.0.push(d);
-            e.1.push(if lfc { 2f64.powf(v) } else { v });
+            e.1.push(y);
         }
     } else {
         if direction == Direction::Auto {
@@ -1098,7 +1114,7 @@ pub fn analyze_file(o: &Opts) -> Result<BatchReport> {
         .flat_map(|g| g.1.iter().copied())
         .filter(|v| v.is_finite())
         .collect();
-    all_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    all_vals.sort_by(|a, b| a.total_cmp(b));
     let p95 = quantile(&all_vals, 0.95);
     let div = match o.scale.as_str() {
         "percent" => 100.0,
@@ -1140,6 +1156,17 @@ pub fn analyze_file(o: &Opts) -> Result<BatchReport> {
 
 pub fn run(o: Opts) -> Result<Vec<Row>> {
     let batch = analyze_file(&o)?;
+    if batch.rows.is_empty() {
+        let why = if batch.notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", batch.notes.join("; "))
+        };
+        bail!(
+            "no dose-response curves could be built from {}{why}",
+            o.input
+        );
+    }
     let stdout_taken = o.out.as_deref() == Some("-")
         || o.json.as_deref() == Some("-")
         || o.html.as_deref() == Some("-");
@@ -1152,19 +1179,19 @@ pub fn run(o: Opts) -> Result<Vec<Row>> {
     if let Some(out) = &o.out {
         write_output(out, &tsv(&batch.rows))?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("table written to {out}");
+            outln!("table written to {out}");
         }
     }
     if let Some(out) = &o.html {
         write_output(out, &html(&batch.rows))?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("HTML report written to {out}");
+            outln!("HTML report written to {out}");
         }
     }
     if let Some(out) = &o.json {
         write_output(out, &serde_json::to_string_pretty(&json(&batch.rows))?)?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("JSON written to {out}");
+            outln!("JSON written to {out}");
         }
     }
     Ok(batch.rows)
@@ -1213,9 +1240,9 @@ fn print_rows(rows: &[Row]) {
         for (s, m) in &a.reasons {
             b += &format!("\n    {} {m}", if *s == Sev::Fatal { "x" } else { "!" });
         }
-        println!("{b}");
+        outln!("{b}");
     }
-    println!(
+    outln!(
         "\n{} curves: {nr} reliable, {nc} caution, {nu} unreliable (no IC50 reported)",
         rows.len()
     );
@@ -1495,18 +1522,24 @@ pub fn calibrate(o: &CalibrateOpts) -> Result<()> {
         Loss::Huber => "huber",
         Loss::Ols => "ols",
     };
-    println!(
+    outln!(
         "calibration on {} simulated curves (seed {}, noise={mname}, loss={lname}); truth known\n",
-        o.n, o.seed
+        o.n,
+        o.seed
     );
-    println!(
+    outln!(
         "{:<11} {:>7} {:>10} {:>10} {:>12} {:>14}",
-        "verdict", "count", "within2x%", "CIcover%", "median|err|", "(log10 units)"
+        "verdict",
+        "count",
+        "within2x%",
+        "CIcover%",
+        "median|err|",
+        "(log10 units)"
     );
     for i in 0..2 {
         let b = &bins[i];
         let mut e = b.abs_err.clone();
-        e.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        e.sort_by(|a, b| a.total_cmp(b));
         let med = if e.is_empty() {
             f64::NAN
         } else {
@@ -1519,7 +1552,7 @@ pub fn calibrate(o: &CalibrateOpts) -> Result<()> {
                 f64::NAN
             }
         };
-        println!(
+        outln!(
             "{:<11} {:>7} {:>10.1} {:>10.1} {:>12.3}",
             names[i],
             b.n,
@@ -1528,19 +1561,17 @@ pub fn calibrate(o: &CalibrateOpts) -> Result<()> {
             med
         );
     }
-    println!("{:<11} {:>7}   (no IC50 reported)", names[2], bins[2].n);
+    outln!("{:<11} {:>7}   (no IC50 reported)", names[2], bins[2].n);
     let ti: usize = ident.iter().sum();
     let tn: usize = nonident.iter().sum();
-    println!(
-        "\nidentifiable curves (>=7 pts, low noise, IC50 and both plateaus inside range): {ti}"
-    );
-    println!(
+    outln!("\nidentifiable curves (>=7 pts, low noise, IC50 and both plateaus inside range): {ti}");
+    outln!(
         "  wrongly UNRELIABLE (false reject): {:.1}%   marked CAUTION: {:.1}%",
         100.0 * ident[2] as f64 / ti.max(1) as f64,
         100.0 * ident[1] as f64 / ti.max(1) as f64
     );
-    println!("non-identifiable curves: {tn}");
-    println!(
+    outln!("non-identifiable curves: {tn}");
+    outln!(
         "  wrongly RELIABLE (false accept): {:.1}%   CAUTION: {:.1}%",
         100.0 * nonident[0] as f64 / tn.max(1) as f64,
         100.0 * nonident[1] as f64 / tn.max(1) as f64
@@ -1844,5 +1875,36 @@ mod tests {
             };
             calibrate(&co).unwrap();
         }
+    }
+
+    #[test]
+    fn prism_lfc_overflow_is_dropped_and_extreme_ci_is_unreliable() {
+        let d = std::env::temp_dir().join(format!("bs_lfc_inf_{}.csv", std::process::id()));
+        let mut s = String::from("ccle_name,pert_dose,LFC\n");
+        for (i, c) in series(0.001, 100.0, 8).iter().enumerate() {
+            let v = if i == 0 {
+                2000.0 // 2^2000 overflows f64 to inf
+            } else {
+                (0.05 + 0.95 / (1.0 + (c / 0.5_f64).powf(1.2))).log2()
+            };
+            s.push_str(&format!("A,{c:.6},{v:.6}\n"));
+        }
+        std::fs::write(&d, s).unwrap();
+        let o = Opts {
+            input: d.to_string_lossy().into(),
+            group_by: None,
+            dose_col: None,
+            resp_col: None,
+            scale: "auto".into(),
+            out: None,
+            html: None,
+            json: None,
+            cfg: Cfg::default(),
+            quiet: true,
+        };
+        let b = analyze_file(&o).unwrap();
+        assert_eq!(b.rows[0].a.n, 7);
+        assert!(b.rows[0].resp.iter().all(|v| v.is_finite()));
+        let _ = std::fs::remove_file(d);
     }
 }

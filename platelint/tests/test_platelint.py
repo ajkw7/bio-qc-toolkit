@@ -9,10 +9,8 @@ import pytest
 from platelint import (
     Effects,
     SCENARIOS,
-    canonical_role,
     correct_positional,
     export_worklist,
-    merge_layout,
     optimise_layout,
     optimise_layouts,
     optimise_strips,
@@ -21,7 +19,7 @@ from platelint import (
     simulate_plate,
     validate,
 )
-from platelint.checks import Thresholds, check_plate
+from platelint.checks import Thresholds
 from platelint.geometry import PlateFormat, all_wells, neighbour_edges, parse_well, well_name
 from platelint.layout import parse_counts, suggest_for_report
 from platelint.simulate import design, make_layout
@@ -85,7 +83,8 @@ def test_read_tidy_stringdtype_partial_one_based_and_excel(tmp_path):
     got_num = read_tidy(df_num)
     assert list(got_num["row"]) == [1, 2] and list(got_num["col"]) == [1, 2]
 
-    # Excel roundtrip
+    # Excel roundtrip (optional dependency)
+    pytest.importorskip("openpyxl")
     xlsx = tmp_path / "plate.xlsx"
     df_num.to_excel(xlsx, index=False)
     got_xlsx = read_tidy(xlsx)
@@ -509,3 +508,85 @@ def test_cli_suggest_plates_and_pins(tmp_path):
     a, b = pd.read_csv(tmp_path / "lay_plate1.csv"), pd.read_csv(tmp_path / "lay_plate2.csv")
     assert (a.set_index("well").loc["A01", "condition"] == "BLANK") and (b.set_index("well").loc["H12", "condition"] == "EXCLUDED")
     assert not (a["condition"].to_numpy() == b["condition"].to_numpy()).all()
+
+
+# ---------------------------------------------------------------- regression tests
+def test_parse_well_rejects_zero_column():
+    for bad in ("A0", "A00", "B00"):
+        with pytest.raises(ValueError):
+            parse_well(bad)
+
+
+def test_read_matrix_rejects_zero_column_header(tmp_path):
+    f = tmp_path / "zero_col.csv"
+    f.write_text("Plate\n,0,1,2\nA,1.0,2.0,3.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="No plate matrix found"):
+        read_matrix(f)
+
+
+def test_read_tidy_existing_value_and_plate_col():
+    df = pd.DataFrame({
+        "well": ["A01", "A02"],
+        "value": ["ignore", "ignore"],
+        "od": [1.5, 2.5],
+        "plate_id": ["old", "old"],
+        "plate": ["p1", "p1"],
+    })
+    got = read_tidy(df, value_col="od", plate_col="plate")
+    assert list(got["value"]) == [1.5, 2.5]
+    assert list(got["plate_id"]) == ["p1", "p1"]
+
+
+def test_inf_and_all_nan_handled_gracefully():
+    df = simulate_plate(96, "random", SCENARIOS["clean"], seed=0)
+    df.loc[0, "value"] = np.inf
+    df.loc[1, "value"] = -np.inf
+    rep = validate(df, thresholds=TH)
+    assert rep.plates[0].n_measured == 94
+
+    all_nan = df.copy()
+    all_nan["value"] = np.nan
+    rep_nan = validate(all_nan, thresholds=TH)
+    assert rep_nan.plates[0].n_measured == 0
+    fixed_nan, infos_nan = correct_positional(all_nan, thresholds=TH)
+    assert len(fixed_nan) == 0 and len(infos_nan) == 1
+
+    empty_df = df.iloc[0:0].copy()
+    fixed_empty, infos_empty = correct_positional(empty_df, thresholds=TH)
+    assert len(fixed_empty) == 0 and infos_empty == []
+
+
+def test_constant_plate_no_kruskal_nan():
+    df = all_wells(PlateFormat.from_size(96))
+    df["plate_id"] = "const"
+    df["value"] = 1.0
+    rep = validate(df, thresholds=TH).plates[0]
+    rc = rep.get("row_col_effect")
+    il = rep.get("interleave")
+    assert rc.status == "pass" and il.status == "pass"
+    assert il.p_value == 1.0
+
+
+def test_optimiser_rejects_out_of_bounds_fixed_and_exclude():
+    counts = parse_counts("A:10,B:10,NEG:6,POS:6")
+    with pytest.raises(ValueError, match="outside"):
+        optimise_layout(counts, size=96, exclude=["A13"], iterations=10)
+    with pytest.raises(ValueError, match="outside"):
+        optimise_layout(counts, size=96, fixed={"A13": "A"}, iterations=10)
+
+
+def test_heatmap_diverging_all_nan_does_not_crash():
+    from platelint.plots import heatmap
+    fmt = PlateFormat.from_size(96)
+    d = pd.DataFrame({"row": [0], "col": [0], "resid": [np.nan]})
+    fig, ax = plt.subplots()
+    heatmap(ax, d, "resid", fmt, "All NaN", diverging=True)
+    plt.close(fig)
+
+
+def test_layout_reuse_accounts_for_well_coordinates():
+    p1 = pd.DataFrame({"plate_id": ["p1", "p1"], "row": [0, 0], "col": [0, 1], "value": [1.0, 2.0], "condition": ["A", "B"]})
+    p2 = pd.DataFrame({"plate_id": ["p2", "p2"], "row": [0, 0], "col": [1, 2], "value": [1.0, 2.0], "condition": ["A", "B"]})
+    exp = validate(pd.concat([p1, p2], ignore_index=True), size=96, thresholds=TH)
+    lr = {r.name: r for r in exp.experiment_results}["layout_reuse"]
+    assert lr.status == "pass"

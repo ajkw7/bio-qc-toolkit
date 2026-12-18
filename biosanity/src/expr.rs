@@ -326,6 +326,28 @@ fn push_hint(hints: &mut [Vec<String>], idx: usize, msg: String) {
     }
 }
 
+/// IDs that occur more than once, sorted, as `ID (xN)`; long lists are cut after five.
+fn duplicate_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for id in ids {
+        *counts.entry(id).or_default() += 1;
+    }
+    let dups: Vec<String> = counts
+        .into_iter()
+        .filter(|&(_, c)| c > 1)
+        .map(|(id, c)| format!("{id} (x{c})"))
+        .collect();
+    if dups.is_empty() {
+        return None;
+    }
+    let more = dups.len().saturating_sub(5);
+    let mut shown = dups.into_iter().take(5).collect::<Vec<_>>().join(", ");
+    if more > 0 {
+        shown.push_str(&format!(", and {more} more"));
+    }
+    Some(shown)
+}
+
 pub fn analyze(o: &Opts) -> Result<Report> {
     let mut notes: Vec<String> = vec![];
     let mut warnings: Vec<String> = vec![];
@@ -333,6 +355,29 @@ pub fn analyze(o: &Opts) -> Result<Report> {
     if bad_cells > 0 {
         warnings.push(format!(
             "warning: {bad_cells} non-numeric/NA matrix cell(s) coerced to 0.0"
+        ));
+    }
+    if let Some(d) = duplicate_ids(m.samples.iter().map(String::as_str)) {
+        warnings.push(format!(
+            "warning: duplicate sample IDs in the matrix header: {d}; metadata can only attach to one column of each"
+        ));
+    }
+    if o.gene_map.is_none()
+        && let Some(d) = duplicate_ids(m.genes.iter().map(String::as_str))
+    {
+        warnings.push(format!(
+            "warning: duplicate gene IDs in the matrix: {d}; each copy is treated as a separate gene"
+        ));
+    }
+    let empty: Vec<&str> = (0..m.samples.len())
+        .filter(|&j| m.data.iter().all(|r| r[j] == 0.0))
+        .map(|j| m.samples[j].as_str())
+        .collect();
+    if !empty.is_empty() {
+        warnings.push(format!(
+            "warning: {} sample(s) have no signal (every value is 0): {}; failed library or misread column? They will look like outliers in every check",
+            empty.len(),
+            empty.iter().take(5).copied().collect::<Vec<_>>().join(", ")
         ));
     }
     if let Some(gm) = &o.gene_map {
@@ -377,10 +422,15 @@ pub fn analyze(o: &Opts) -> Result<Report> {
             .enumerate()
             .map(|(i, s)| (s.as_str(), i))
             .collect();
-        let mut matched = 0;
+        let mut seen = vec![false; n];
+        if let Some(d) = duplicate_ids(rows.iter().filter_map(|r| r.get(sc).map(String::as_str))) {
+            warnings.push(format!(
+                "warning: duplicate sample IDs in the metadata: {d}; the last row of each is used"
+            ));
+        }
         for r in &rows {
             if let Some(&i) = r.get(sc).and_then(|s| idx.get(s.as_str())) {
-                matched += 1;
+                seen[i] = true;
                 for (j, col) in h.iter().enumerate() {
                     if j != sc {
                         meta[i].insert(col.clone(), r.get(j).cloned().unwrap_or_default());
@@ -388,6 +438,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
                 }
             }
         }
+        let matched = seen.iter().filter(|&&b| b).count();
         if matched == 0 {
             bail!(
                 "no metadata sample IDs match the matrix columns (matrix e.g. {:?}, metadata e.g. {:?}); try --sample-col",
@@ -549,7 +600,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
     if cand.len() < 10 {
         bail!("too few informative genes ({}) for PCA", cand.len());
     }
-    cand.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    cand.sort_by(|a, b| b.1.total_cmp(&a.1));
     cand.truncate(o.top_genes);
     let g = cand.len();
     let mut x = DMatrix::<f64>::zeros(g, n);
@@ -560,9 +611,17 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         }
     }
     let gram = x.transpose() * &x;
-    let eig = SymmetricEigen::new(gram.clone());
+    if !gram.iter().all(|v| v.is_finite()) {
+        bail!(
+            "expression values are too large to analyse (overflow); check --input-scale and the matrix units"
+        );
+    }
+    // nalgebra's default eigen-solver has no iteration cap; bound it so odd input errors out.
+    let Some(eig) = SymmetricEigen::try_new(gram.clone(), f64::EPSILON, 10_000) else {
+        bail!("PCA did not converge; the expression matrix looks degenerate or corrupt");
+    };
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| eig.eigenvalues[b].partial_cmp(&eig.eigenvalues[a]).unwrap());
+    order.sort_by(|&a, &b| eig.eigenvalues[b].total_cmp(&eig.eigenvalues[a]));
     let total: f64 = (0..n).map(|i| gram[(i, i)]).sum();
     let npc = 10.min(n - 1);
     let mut pcs = vec![vec![0.0; npc]; n];
@@ -656,7 +715,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
                 .filter(|&j| j != i && lab[j].is_some())
                 .map(|j| (pc_dist(i, j), j))
                 .collect();
-            d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            d.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
             let kk = k.min(d.len());
             for (_, j) in d.iter().take(kk) {
@@ -732,7 +791,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
                 }
             }
         }
-        cands.sort_by(|u, v| u.0.partial_cmp(&v.0).unwrap());
+        cands.sort_by(|u, v| u.0.total_cmp(&v.0));
         let mut paired = vec![false; n];
         for (_, a, b) in cands {
             if !paired[a] && !paired[b] {
@@ -875,7 +934,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         }
         if info.len() >= 6 {
             let mut rf: Vec<f64> = info.iter().map(|t| t.2).collect();
-            rf.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            rf.sort_by(|a, b| a.total_cmp(b));
             let med = rf[rf.len() / 2];
             if med < 0.2 {
                 notes.push(format!(
@@ -1021,45 +1080,45 @@ pub fn run(o: Opts) -> Result<Report> {
             eprintln!("{w}");
         }
         for n in &r.notes {
-            println!("{n}");
+            outln!("{n}");
         }
-        println!("\nFlagged samples:");
+        outln!("\nFlagged samples:");
         for (j, sample) in r.samples.iter().enumerate() {
             if r.status[j] != "OK" {
-                println!("  {} [{}]", sample, r.status[j]);
+                outln!("  {} [{}]", sample, r.status[j]);
                 for f in &r.flags[j] {
-                    println!("      - {f}");
+                    outln!("      - {f}");
                 }
             }
         }
         let nswap = r.count("LIKELY_SWAP");
         let nrev = r.count("REVIEW");
         let nok = r.count("OK");
-        println!(
+        outln!(
             "\nsummary: {} samples; {nswap} likely swap, {nrev} to review, {nok} OK",
             r.samples.len()
         );
-        println!(
+        outln!(
             "caveat: flags are evidence from expression only; confirm against sample sheets before correcting labels."
         );
     }
     if let Some(out) = &o.out {
         write_output(out, &r.tsv)?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("per-sample table written to {out}");
+            outln!("per-sample table written to {out}");
         }
     }
     if let Some(out) = &o.html {
         write_output(out, &html(&r))?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("HTML report written to {out}");
+            outln!("HTML report written to {out}");
         }
     }
     if let Some(out) = &o.json {
         let v: Vec<_> = (0..r.samples.len()).map(|i| serde_json::json!({"sample": r.samples[i], "status": r.status[i], "pred_sex": r.pred_sex[i], "meta_sex": r.meta_sex[i], "sex_score": r.sex_score[i], "flags": r.flags[i]})).collect();
         write_output(out, &serde_json::to_string_pretty(&v)?)?;
         if !o.quiet && out != "-" && !stdout_taken {
-            println!("JSON written to {out}");
+            outln!("JSON written to {out}");
         }
     }
     Ok(r)
@@ -1314,6 +1373,55 @@ mod tests {
                 .filter(|(_, s)| *s != "OK")
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn duplicate_ids_and_empty_samples_are_warned_about() {
+        let d = demo_dir("dups");
+        let text = std::fs::read_to_string(format!("{d}/clean_matrix.tsv")).unwrap();
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        let header: Vec<&str> = lines[0].split('\t').collect();
+        let (first, last) = (header[1].to_string(), header.len() - 1);
+        // Duplicate a sample ID, zero out the last sample, and repeat the first gene.
+        lines[0] = lines[0].replacen(header[last], &first, 1);
+        for l in lines.iter_mut().skip(1) {
+            let mut f: Vec<String> = l.split('\t').map(String::from).collect();
+            f[last] = "0".into();
+            *l = f.join("\t");
+        }
+        lines.push(lines[1].clone());
+        let mp = format!("{d}/dups_matrix.tsv");
+        std::fs::write(&mp, lines.join("\n")).unwrap();
+
+        let r = analyze(&Opts::new(&mp, Some(&format!("{d}/clean_meta.tsv")))).unwrap();
+        let w = r.warnings.join("\n");
+        assert!(
+            w.contains("duplicate sample IDs in the matrix header"),
+            "{w}"
+        );
+        assert!(w.contains("duplicate gene IDs"), "{w}");
+        assert!(w.contains("no signal"), "{w}");
+
+        let clean = analyze(&Opts::new(
+            &format!("{d}/clean_matrix.tsv"),
+            Some(&format!("{d}/clean_meta.tsv")),
+        ))
+        .unwrap();
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+    }
+
+    #[test]
+    fn duplicate_ids_are_summarised() {
+        assert_eq!(duplicate_ids(["a", "b", "c"].into_iter()), None);
+        assert_eq!(
+            duplicate_ids(["b", "a", "b", "a", "b"].into_iter()).as_deref(),
+            Some("a (x2), b (x3)")
+        );
+        let many: Vec<String> = (0..8)
+            .flat_map(|i| [format!("g{i}"), format!("g{i}")])
+            .collect();
+        let s = duplicate_ids(many.iter().map(String::as_str)).unwrap();
+        assert!(s.ends_with("and 3 more"), "{s}");
     }
 
     #[test]

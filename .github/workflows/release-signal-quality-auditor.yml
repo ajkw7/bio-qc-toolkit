@@ -1,0 +1,146 @@
+name: release-signal-quality-auditor
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. signal-quality-auditor-v0.2.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update a GitHub Release with attached artifacts"
+        required: false
+        default: true
+        type: boolean
+      publish_pypi:
+        description: "Publish distributions to PyPI (requires Trusted Publishing / pypi environment)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: signal-quality-auditor
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -m build
+      - run: twine check dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: signal-quality-auditor/dist/*
+          if-no-files-found: error
+
+  gui:
+    name: Build GUI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: signal-quality-auditor
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: signal-quality-auditor/gui
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libvulkan1 libgtk-3-dev
+      - run: cargo build --release --manifest-path gui/Cargo.toml
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist-gui/pkg
+          cp gui/target/release/sqa-gui${{ matrix.ext }} dist-gui/pkg/
+          cp README.md dist-gui/pkg/
+          tar -C dist-gui/pkg -czf dist-gui/sqa-gui-${{ inputs.tag }}-${{ matrix.target }}.tar.gz .
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-gui/pkg | Out-Null
+          Copy-Item "gui/target/release/sqa-gui${{ matrix.ext }}" dist-gui/pkg/
+          Copy-Item README.md dist-gui/pkg/
+          Compress-Archive -Path dist-gui/pkg/* -DestinationPath "dist-gui/sqa-gui-${{ inputs.tag }}-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sqa-gui-${{ matrix.target }}
+          path: signal-quality-auditor/dist-gui/sqa-gui-${{ inputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    needs: [build, gui]
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*
+
+  pypi-release:
+    name: PyPI Release
+    needs: build
+    if: ${{ inputs.publish_pypi }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

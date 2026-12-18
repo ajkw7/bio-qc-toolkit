@@ -45,7 +45,8 @@ pub fn theme(dark: bool) -> Theme {
 }
 
 /// Whether Windows is set to dark app mode (registry `AppsUseLightTheme`).
-/// Defaults to dark if it cannot be read.
+/// Defaults to dark on non-Windows platforms or if it cannot be read.
+#[cfg(windows)]
 pub fn system_is_dark() -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
@@ -61,4 +62,9 @@ pub fn system_is_dark() -> bool {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| !s.trim_end().ends_with("0x1"))
         .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+pub fn system_is_dark() -> bool {
+    true
 }

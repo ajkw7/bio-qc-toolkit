@@ -69,8 +69,14 @@ class AuditResult:
 
     def usable_windows(self, window_s: float = 30.0, step_s: float | None = None, min_usable: float = 0.9) -> pd.DataFrame:
         """Fixed-length analysis windows with their usable fraction, e.g. for 30 s HRV epochs."""
-        step = step_s or window_s
+        step = window_s if step_s is None else step_s
+        if not np.isfinite(window_s) or window_s <= 0:
+            raise ValueError(f"window_s must be positive, got {window_s}")
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError(f"step_s must be positive, got {step}")
         W, S = int(round(window_s * self.fs)), int(round(step * self.fs))
+        if W <= 0 or S <= 0:
+            raise ValueError(f"window_s ({window_s}) and step_s ({step}) must be at least 1 sample at fs={self.fs}")
         if self.n < W:
             return pd.DataFrame(columns=["start_s", "end_s", "usable_fraction", "ok"])
         cs = np.concatenate(([0], np.cumsum(self.usable_mask)))
@@ -129,6 +135,8 @@ def _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, accel_info=Non
 def _audit(x, fs: float, kind: str = "ecg", cfg: Config | None = None, accel=None, accel_fs: float | None = None):
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}")
+    if not np.isfinite(fs) or fs <= 0:
+        raise ValueError(f"sampling rate fs must be positive, got {fs}")
     cfg = cfg or Config()
     x = np.asarray(x, float)
     n = len(x)
@@ -209,6 +217,8 @@ def audit_long(x, fs: float, kind: str = "ecg", cfg: Config | None = None, chunk
     once over the bins of the whole record.
     """
     cfg = cfg or Config()
+    if not np.isfinite(fs) or fs <= 0:
+        raise ValueError(f"sampling rate fs must be positive, got {fs}")
     if chunk_s < max(10.0, 2 * cfg.win_s):
         raise ValueError(f"chunk_s must be at least {max(10.0, 2 * cfg.win_s):g} s, got {chunk_s}")
     x = np.asarray(x, float)

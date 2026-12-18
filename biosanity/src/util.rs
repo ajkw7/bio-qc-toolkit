@@ -19,15 +19,47 @@ pub fn decode(bytes: Vec<u8>) -> Result<String> {
     }
 }
 
-/// Read a delimited table (tab or comma auto-detected). Returns (header, rows).
+/// Read a delimited table (tab, semicolon or comma auto-detected). Returns (header, rows).
 pub fn read_table(path: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let text = read_text(path)?;
     parse_table(&text)
 }
 
+/// Tab wins; otherwise whichever of `;` and `,` is more frequent outside double quotes
+/// (ties go to comma). Semicolon-separated files are what many spreadsheet locales export.
+fn sniff_delimiter(first_line: &str) -> u8 {
+    if first_line.contains('\t') {
+        return b'\t';
+    }
+    let (mut semi, mut comma, mut quoted) = (0usize, 0usize, false);
+    for c in first_line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => semi += 1,
+            ',' if !quoted => comma += 1,
+            _ => {}
+        }
+    }
+    if semi > comma { b';' } else { b',' }
+}
+
+/// In a `;`-separated file a cell like `0,25` or `-1,5e-3` is a number with a decimal comma.
+fn decimal_comma_to_point(cell: &str) -> String {
+    let body = cell.strip_prefix(['-', '+']).unwrap_or(cell);
+    let mut parts = body.splitn(2, ',');
+    let (int, rest) = (parts.next().unwrap_or(""), parts.next());
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    match rest {
+        Some(r) if digits(int) && r.split(['e', 'E']).next().is_some_and(digits) => {
+            cell.replacen(',', ".", 1)
+        }
+        _ => cell.to_string(),
+    }
+}
+
 pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let delim = if first.contains('\t') { b'\t' } else { b',' };
+    let delim = sniff_delimiter(first);
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delim)
         .has_headers(false)
@@ -40,7 +72,18 @@ pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
         if rec.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        rows.push(rec.iter().map(|s| s.trim().to_string()).collect());
+        rows.push(
+            rec.iter()
+                .map(|s| {
+                    let s = s.trim();
+                    if delim == b';' {
+                        decimal_comma_to_point(s)
+                    } else {
+                        s.to_string()
+                    }
+                })
+                .collect(),
+        );
     }
     if rows.is_empty() {
         anyhow::bail!("table is empty");
@@ -98,7 +141,7 @@ impl Rng {
 /// Average ranks (1-based) for Spearman.
 pub fn ranks(v: &[f64]) -> Vec<f64> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal));
+    idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
     let mut r = vec![0.0; v.len()];
     let mut i = 0;
     while i < idx.len() {
@@ -150,12 +193,27 @@ pub fn get(url: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Writes one line to stdout. A closed pipe is not an error for a reporting tool: the reader
+/// chose to stop, so the output is dropped and the run continues.
+pub fn stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.write_all(b"\n"))
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("error: writing to stdout: {e}");
+    }
+}
+
 /// Write text to `path`, or to stdout when `path == "-"`.
 pub fn write_output(path: &str, content: &str) -> Result<()> {
     if path == "-" {
         let mut out = std::io::stdout().lock();
-        out.write_all(content.as_bytes())?;
-        out.flush()?;
+        let res = out.write_all(content.as_bytes()).and_then(|()| out.flush());
+        if let Err(e) = res
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
+        }
     } else {
         std::fs::write(path, content).with_context(|| format!("writing {path}"))?;
     }
@@ -183,7 +241,7 @@ pub fn median(v: &[f64]) -> f64 {
     if s.is_empty() {
         return f64::NAN;
     }
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| a.total_cmp(b));
     quantile(&s, 0.5)
 }
 
@@ -263,5 +321,70 @@ pub fn sig(x: f64, n: usize) -> String {
         format!("{:.*e}", n.saturating_sub(1), x)
     } else {
         format!("{:.*}", (n as i32 - 1 - mag).max(0) as usize, x)
+    }
+}
+
+/// Platform IDs (`GPL570`, ...) of the per-platform series matrices in an NCBI directory listing
+/// for series `acc`. Only names of the exact form `<acc>-GPL<digits>_series_matrix.txt.gz` are
+/// accepted, so nothing else in the listing can influence the file names written locally.
+pub fn geo_platform_matrices(listing_html: &str, acc: &str) -> Vec<String> {
+    let prefix = format!("{acc}-");
+    let mut out: Vec<String> = listing_html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter_map(|href| href.strip_prefix(prefix.as_str()))
+        .filter_map(|name| name.strip_suffix("_series_matrix.txt.gz"))
+        .filter(|gpl| {
+            gpl.strip_prefix("GPL")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{geo_platform_matrices, parse_table};
+
+    #[test]
+    fn delimiter_is_sniffed_and_decimal_commas_converted() {
+        let semi = "drug;dose;response\r\nA;0,001;0,95\r\nA;0,01;-1,5e-1\r\nA;1;x,y\r\n";
+        let (h, rows) = parse_table(semi).unwrap();
+        assert_eq!(h, ["drug", "dose", "response"]);
+        assert_eq!(rows[0], ["A", "0.001", "0.95"]);
+        assert_eq!(rows[1], ["A", "0.01", "-1.5e-1"]);
+        assert_eq!(
+            rows[2],
+            ["A", "1", "x,y"],
+            "non-numeric cells are left alone"
+        );
+
+        // Commas stay commas, including a semicolon inside a quoted header name.
+        let (h, rows) = parse_table("\"drug; batch\",dose\nA,1,5\n").unwrap();
+        assert_eq!(h, ["drug; batch", "dose"]);
+        assert_eq!(rows[0], ["A", "1", "5"]);
+        let (h, _) = parse_table("a\tb;c\n1\t2\n").unwrap();
+        assert_eq!(h, ["a", "b;c"]);
+    }
+
+    #[test]
+    fn platform_listing_is_parsed_strictly() {
+        let html = r#"<a href="/geo/series/GSE10nnn/GSE10000/">Parent Directory</a>
+<a href="GSE10000-GPL8321_series_matrix.txt.gz">x</a>
+<a href="GSE10000-GPL1261_series_matrix.txt.gz">x</a>
+<a href="GSE10000-GPL1261_series_matrix.txt.gz">dup</a>
+<a href="GSE10000-GPL_series_matrix.txt.gz">no digits</a>
+<a href="GSE10000-../evil_series_matrix.txt.gz">traversal</a>
+<a href="GSE10000-GPL12/x_series_matrix.txt.gz">slash</a>
+<a href="GSE10001-GPL5_series_matrix.txt.gz">other series</a>"#;
+        assert_eq!(
+            geo_platform_matrices(html, "GSE10000"),
+            ["GPL1261", "GPL8321"]
+        );
+        assert!(geo_platform_matrices("<html></html>", "GSE10000").is_empty());
     }
 }

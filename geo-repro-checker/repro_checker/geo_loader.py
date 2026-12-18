@@ -111,6 +111,11 @@ def _load_matrix_dataset(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
     else:
         raise ReproError("geo.matrix_path requires geo.meta_path (or geo.soft_path/geo.accession) for sample metadata.")
 
+    if meta.index.has_duplicates:
+        n_dup_meta = int(meta.index.duplicated().sum())
+        log.add("load", f"Duplicate sample IDs in metadata ({n_dup_meta} rows).", "Kept the first occurrence.", "medium", None, "data")
+        meta = meta[~meta.index.duplicated(keep="first")]
+
     shared = [c for c in expr.columns if c in meta.index]
     if len(shared) < 4:
         raise ReproError(f"Only {len(shared)} samples overlap between geo.matrix_path and metadata.")
@@ -254,7 +259,7 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
 # --------------------------------------------------------------------------- probe -> gene
 def _symbol_from_cell(value, column: str) -> tuple[str | None, bool]:
     """Return (first symbol or None, whether the probe mapped to several genes)."""
-    if value is None or (isinstance(value, float) and value != value):
+    if value is None or pd.isna(value):
         return None, False
     text = str(value).strip()
     if text in {"", "---", "NA", "nan", "None"}:

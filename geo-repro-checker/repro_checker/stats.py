@@ -42,16 +42,16 @@ def collapse_probes(X: pd.DataFrame, probe2gene: pd.Series, method: str) -> pd.D
     df = X.loc[p2g.index]
     genes = p2g
     if method == "max_mean":
-        best = df.mean(axis=1).groupby(genes).idxmax()
+        best = df.mean(axis=1).fillna(-np.inf).groupby(genes).idxmax()
         out = df.loc[best.to_numpy()]
         out.index = best.index
     elif method == "max_var":
-        best = df.var(axis=1).groupby(genes).idxmax()
+        best = df.var(axis=1).fillna(-np.inf).groupby(genes).idxmax()
         out = df.loc[best.to_numpy()]
         out.index = best.index
     elif method == "max_iqr":
         iqr = df.quantile(0.75, axis=1) - df.quantile(0.25, axis=1)
-        best = iqr.groupby(genes).idxmax()
+        best = iqr.fillna(-np.inf).groupby(genes).idxmax()
         out = df.loc[best.to_numpy()]
         out.index = best.index
     elif method == "first":

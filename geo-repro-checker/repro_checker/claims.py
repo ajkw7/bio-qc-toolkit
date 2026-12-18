@@ -37,12 +37,12 @@ def _read_gene_list(path: Path) -> list[str]:
     if not path.exists():
         raise ReproError(f"claims file does not exist: {path}")
     genes = []
-    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         token = re.split(r"[,\t;]", line)[0].strip().strip('"')
-        if i == 0 and token.lower() in _GENE_HEADERS:
+        if not genes and token.lower() in _GENE_HEADERS:
             continue
         genes.append(token)
     return genes
@@ -177,11 +177,14 @@ def evaluate_claims(de: pd.DataFrame, sig: pd.Series, claims: dict | None) -> li
         cover = len(shared) / max(len(tab), 1)
         need_corr = float(claims.get("min_logfc_corr", DEFAULT_MIN_LOGFC_CORR))
         need_cov = float(claims.get("min_table_coverage", DEFAULT_MIN_TABLE_COVERAGE))
-        if len(shared) < 10:
-            checks.append(dict(name="table_log2FC_correlation", claimed=need_corr, observed=float("nan"), passed=False, detail=f"only {len(shared)} of {len(tab)} table genes are in our results; cannot compare"))
+        lfc_shared = [
+            g for g in shared if np.isfinite(tab.loc[g, "log2FC"]) and np.isfinite(de.loc[ours_idx[g], "log2FC"])
+        ]
+        if len(lfc_shared) < 10:
+            checks.append(dict(name="table_log2FC_correlation", claimed=need_corr, observed=float("nan"), passed=False, detail=f"only {len(lfc_shared)} of {len(tab)} table genes are in our results; cannot compare"))
         else:
-            paper_lfc = tab.loc[shared, "log2FC"]
-            our_lfc = de.loc[[ours_idx[g] for g in shared], "log2FC"]
+            paper_lfc = tab.loc[lfc_shared, "log2FC"]
+            our_lfc = de.loc[[ours_idx[g] for g in lfc_shared], "log2FC"]
             rho = float(spearmanr(paper_lfc, our_lfc)[0])
             nz = paper_lfc.to_numpy() != 0
             sign_str = ""
@@ -194,7 +197,7 @@ def evaluate_claims(de: pd.DataFrame, sig: pd.Series, claims: dict | None) -> li
                     claimed=need_corr,
                     observed=round(rho, 3) if np.isfinite(rho) else float("nan"),
                     passed=bool(np.isfinite(rho) and rho >= need_corr and cover >= need_cov),
-                    detail=f"Spearman rho {rho:.2f} on {len(shared)} shared genes{sign_str}; coverage {cover:.0%} (need rho >= {need_corr}, coverage >= {need_cov:.0%})",
+                    detail=f"Spearman rho {rho:.2f} on {len(lfc_shared)} shared genes{sign_str}; coverage {cover:.0%} (need rho >= {need_corr}, coverage >= {need_cov:.0%})",
                 )
             )
             need_p = float(claims.get("min_pval_corr", 0.85))

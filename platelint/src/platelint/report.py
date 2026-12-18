@@ -85,7 +85,8 @@ def check_layout_reuse(plates: dict[str, pd.DataFrame]) -> CheckResult | None:
     for pid, d in plates.items():
         if "condition" not in d.columns or d["condition"].isna().all():
             return None
-        sigs[pid] = tuple(d.sort_values(["row", "col"])["condition"].astype(str))
+        s = d.sort_values(["row", "col"])
+        sigs[pid] = tuple(zip(s["row"].astype(int), s["col"].astype(int), s["condition"].astype(str)))
     if len(sigs) < 2:
         return None
     n_unique = len(set(sigs.values()))

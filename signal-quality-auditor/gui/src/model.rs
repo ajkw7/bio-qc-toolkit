@@ -292,7 +292,12 @@ impl Thresholds {
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<f64>().map_err(|_| format!("'No data' values must be numbers (got '{s}')")))
+            .map(|s| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("'No data' values must be finite numbers (got '{s}')"))
+            })
             .collect()
     }
 
@@ -342,6 +347,10 @@ mod tests {
         assert_eq!(cfg["sentinel_values"], json!([0.0, -32768.0]));
         t.sentinels = "0, x".into();
         assert!(t.to_config().unwrap_err().contains("'x'"));
+        t.sentinels = "0, NaN".into();
+        assert!(t.to_config().is_err());
+        t.sentinels = "inf".into();
+        assert!(t.to_config().is_err());
     }
 
     #[test]

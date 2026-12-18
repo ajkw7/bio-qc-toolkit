@@ -80,6 +80,8 @@ def optimise_layout(counts: dict[str, int], size: int = 96, buffer_edge: bool = 
     excluded = set()
     for w in exclude or []:
         r_, c_ = parse_well(w)
+        if not (0 <= r_ < fmt.n_rows and 0 <= c_ < fmt.n_cols):
+            raise ValueError(f"excluded well {w!r} is outside {fmt.n_wells}-well ({fmt.n_rows}x{fmt.n_cols}) bounds")
         excluded.add(r_ * fmt.n_cols + c_)
     ok = np.ones(fmt.n_wells, bool)
     if buffer_edge:
@@ -103,6 +105,8 @@ def optimise_layout(counts: dict[str, int], size: int = 96, buffer_edge: bool = 
     fixed_codes: dict[int, int] = {}
     for w, cond in (fixed or {}).items():
         r_, c_ = parse_well(w)
+        if not (0 <= r_ < fmt.n_rows and 0 <= c_ < fmt.n_cols):
+            raise ValueError(f"fixed well {w!r} is outside {fmt.n_wells}-well ({fmt.n_rows}x{fmt.n_cols}) bounds")
         idx = r_ * fmt.n_cols + c_
         if idx not in pos_in_usable:
             raise ValueError(f"fixed well {w} is excluded, on the buffered edge ring or off the plate")

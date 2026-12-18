@@ -36,13 +36,15 @@ def _hf_ratio(g: np.ndarray) -> float:
     """Fraction of spectral power at spatial frequencies >= 0.1 cycles/pixel."""
     h, w = g.shape
     ch, cw = min(h, 1024), min(w, 1024)
+    if ch < 2 or cw < 2:
+        return 0.0
     y0, x0 = (h - ch) // 2, (w - cw) // 2
     crop = g[y0 : y0 + ch, x0 : x0 + cw]
     crop = crop - crop.mean()
     win = np.outer(np.hanning(ch), np.hanning(cw)).astype(np.float32)
     spec = np.fft.rfft2(crop * win)
     power = spec.real**2 + spec.imag**2
-    r = np.hypot(np.fft.fftfreq(ch)[:, None], np.fft.fftfreq(cw)[None, :])
+    r = np.hypot(np.fft.fftfreq(ch)[:, None], np.fft.rfftfreq(cw)[None, :])
     total = power[r > 0.01].sum()
     return float(power[r >= 0.1].sum() / (total + EPS))
 
@@ -97,7 +99,7 @@ def blur_metrics(
     edge_sharp = np.nan
     mask = None
     contrast = 0.0
-    if fg is not None:
+    if fg is not None and fg.any() and (~fg).any():
         contrast = abs(float(gray[fg].mean()) - float(gray[~fg].mean()))
         mask = cv2.dilate(fg.astype(np.uint8), _disk(7)).astype(bool)
         boundary = (fg.astype(np.uint8) - cv2.erode(fg.astype(np.uint8), _disk(1))).astype(bool)
@@ -147,12 +149,18 @@ def illumination_fit(
     cannot explode ratios), ``surface`` (33 x 33 fitted field) and ``resid`` (RMS of the
     block field around the fit, relative to ``ref``; high = patchy rather than smooth).
     """
+    if grid < 2:
+        raise ValueError(f"grid must be >= 2, got {grid}")
     h, w = gray.shape
     s = min(1.0, max_side / max(h, w))
     small = gray
     if s < 1.0:
         small = cv2.resize(
             gray, (max(grid * 4, int(w * s)), max(grid * 4, int(h * s))), interpolation=cv2.INTER_AREA
+        )
+    if small.shape[0] < grid or small.shape[1] < grid:
+        small = cv2.resize(
+            small, (max(small.shape[1], grid), max(small.shape[0], grid)), interpolation=cv2.INTER_LINEAR
         )
     hs, ws = small.shape
     ys = np.linspace(0, hs, grid + 1).astype(int)
@@ -258,7 +266,7 @@ def staining_metrics(
                   (the latter catches white-balance / lamp-colour drift).
     """
     out: Dict[str, float] = {"fg_fraction": frac, "fg_valid": False}
-    if fg is None:
+    if fg is None or not fg.any() or not (~fg).any():
         return out
 
     fg_pix, bg_pix = gray[fg], gray[~fg]

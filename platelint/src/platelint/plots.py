@@ -59,7 +59,10 @@ def heatmap(ax, d: pd.DataFrame, col: str, fmt: PlateFormat, title: str, divergi
     if pct:
         m = 100.0 * np.expm1(m)
     if diverging:
-        lim = np.nanpercentile(np.abs(m), 98) or 1.0
+        finite_abs = np.abs(m[np.isfinite(m)])
+        lim = float(np.percentile(finite_abs, 98)) if finite_abs.size else 1.0
+        if lim <= 0:
+            lim = 1.0
         im = ax.imshow(m, cmap=DIV, norm=TwoSlopeNorm(0, -lim, lim))
     else:
         im = ax.imshow(m, cmap=SEQ)
