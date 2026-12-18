@@ -86,6 +86,9 @@ fn spawn(program: &str, prefix: &[String]) -> std::io::Result<Child> {
 
 /// What the process wrote to stderr before it died, for the error message.
 fn exit_message(child: &mut Child) -> String {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
     let _ = child.wait();
     let mut stderr = String::new();
     if let Some(mut pipe) = child.stderr.take() {

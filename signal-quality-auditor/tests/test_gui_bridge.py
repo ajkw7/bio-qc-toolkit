@@ -82,6 +82,8 @@ def test_csv_load_and_batch(tmp_path):
     assert info["fs"] == pytest.approx(fs)
     rows = call("batch_csv", paths=paths + [str(bad)], kind="ppg", fs=fs, column="ppg")["rows"]
     assert [r["verdict"] for r in rows].count("ERROR") == 1 and len(rows) == 3
+    rows_ts = call("batch_csv", paths=paths, kind="ppg", fs=None, time_col="t", unit="s", column="ppg")["rows"]
+    assert len(rows_ts) == 2 and all(r["verdict"] != "ERROR" for r in rows_ts)
     call("export", what="batch", path=str(tmp_path / "b.csv"))
 
 
@@ -94,8 +96,8 @@ def test_decimate_keeps_extremes():
 
 
 def test_bridge_process_speaks_json_lines():
-    req = json.dumps({"id": 5, "op": "init"}) + "\n" + json.dumps({"id": 6, "op": "audit"}) + "\n"
+    req = "123\n" + json.dumps({"id": 5, "op": "init"}) + "\n" + json.dumps({"id": 6, "op": "audit"}) + "\n"
     out = subprocess.run([sys.executable, "-m", "sqa", "gui-bridge"], input=req, capture_output=True,
                          text=True, timeout=120, check=True).stdout.splitlines()
-    first, second = (json.loads(line) for line in out)
-    assert first["id"] == 5 and first["ok"] and second["id"] == 6 and not second["ok"]
+    bad_req, first, second = (json.loads(line) for line in out)
+    assert not bad_req["ok"] and first["id"] == 5 and first["ok"] and second["id"] == 6 and not second["ok"]

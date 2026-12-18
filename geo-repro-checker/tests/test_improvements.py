@@ -311,6 +311,62 @@ def test_validation_script_design_is_full_rank():
     rin = rng.normal(8.0, 0.8, n)
     Y = rng.normal(8, 1, (G, n))
     cov = np.column_stack([[(subject == s).astype(float) for s in range(1, n_pairs)]])
-    cov = np.column_stack([cov.T, rin]) if cov.ndim == 3 else np.column_stack([(subject == s).astype(float) for s in range(1, n_pairs)] + [rin])
+    cov = np.column_stack([(subject == s).astype(float) for s in range(1, n_pairs)] + [rin])
     beta, t, p = linear_model_fit(Y, case.astype(bool), cov, moderated=True)
     assert len(beta) == G and np.all(np.isfinite(p))
+
+
+def test_regression_edge_cases(tmp_path):
+    # 1. collapse_probes with all-NaN variance/IQR/mean group does not crash
+    X = pd.DataFrame(
+        {"a": [1.0, np.nan, 2.0], "b": [np.nan, np.nan, 3.0], "c": [np.nan, np.nan, 4.0]},
+        index=["p1", "p2", "p3"],
+    )
+    g = pd.Series({"p1": "G1", "p2": "G1", "p3": "G2"})
+    for m in ("max_var", "max_iqr", "max_mean"):
+        out = collapse_probes(X, g, m)
+        assert list(out.index) == ["G1", "G2"]
+
+    # 2. build_design with inf covariate produces no NaNs; invalid regex raises ReproError
+    meta = pd.DataFrame({"tissue": ["case", "case", "ctrl", "ctrl"], "age": ["10", "20", "inf", "40"]}, index=["s1", "s2", "s3", "s4"])
+    labels = pd.Series(["case", "case", "control", "control"], index=meta.index)
+    design = build_design(meta, labels, ["age"], None, AmbiguityLog())
+    assert design.covariates is not None and np.isfinite(design.covariates.to_numpy(float)).all()
+    with pytest.raises(ReproError, match="Invalid case regex"):
+        assign_groups(meta, MethodsSpec({"groups": {"column": "tissue", "case": "regex:[unclosed", "control": "ctrl"}}), AmbiguityLog())
+
+    # 3. evaluate_claims handles NaN in results_table log2FC; _read_gene_list skips header after comments
+    from repro_checker.claims import _read_gene_list
+
+    glist = tmp_path / "genes.txt"
+    glist.write_text("# comment\n\ngene\nTP53\nEGFR\n", encoding="utf-8")
+    assert _read_gene_list(glist) == ["TP53", "EGFR"]
+
+    genes = [f"G{i}" for i in range(15)]
+    de = pd.DataFrame({"log2FC": np.linspace(-2, 2, 15), "pvalue": np.linspace(0.01, 0.5, 15), "padj": np.linspace(0.01, 0.5, 15)}, index=genes)
+    tab = pd.DataFrame({"log2FC": [np.nan] + list(np.linspace(-1.8, 2, 14))}, index=genes)
+    checks = evaluate_claims(de, pd.Series(True, index=genes), {"_table": tab})
+    assert checks[0]["passed"] and np.isfinite(checks[0]["observed"])
+
+    # 4. duplicate sample IDs in meta.csv are deduplicated; pd.NA in platform cell returns None
+    assert _symbol_from_cell(pd.NA, "Gene Symbol") == (None, False)
+    expr_df = pd.DataFrame([[1, 2, 3, 4], [5, 6, 7, 8]], index=["G1", "G2"], columns=["S1", "S2", "S3", "S4"])
+    meta_dup = pd.DataFrame({"tissue": ["case", "case", "case", "ctrl", "ctrl"]}, index=["S1", "S1", "S2", "S3", "S4"])
+    m_p, meta_p = tmp_path / "m.csv", tmp_path / "meta.csv"
+    expr_df.to_csv(m_p)
+    meta_dup.to_csv(meta_p)
+    log = AmbiguityLog()
+    ds = load_geo(MethodsSpec({"geo": {"matrix_path": str(m_p), "meta_path": str(meta_p)}}, tmp_path), log)
+    assert ds.meta.shape[0] == 4 and any("Duplicate sample IDs" in e.message for e in log.entries)
+
+    # 5. resolve_config rejects bad numeric/int params; huge 10^N in methods text doesn't overflow
+    scan_methods_text("Threshold was p < 10^500.")
+    for bad in (
+        {"statistics": {"alpha": 0}},
+        {"statistics": {"alpha": "abc"}},
+        {"statistics": {"lfc_threshold": -1}},
+        {"figure": {"top_labels": -2}},
+        {"figure": {"top_labels": True}},
+    ):
+        with pytest.raises(ReproError):
+            resolve_config(MethodsSpec(bad), AmbiguityLog())

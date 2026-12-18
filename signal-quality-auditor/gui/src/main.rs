@@ -672,6 +672,7 @@ impl App {
     /// New audit on screen: reset the trace and per-epoch counts.
     fn show_audit(&mut self, audit: Audit) -> Task<Message> {
         self.audit_gen += 1;
+        self.busy.remove(&Job::Audit);
         let opts = window_options(audit.summary.duration_s);
         if !opts.contains(&self.trace.window) {
             self.trace.window = default_window(&opts);
@@ -724,7 +725,14 @@ impl App {
         match kind {
             ExportKind::Thresholds => args["config"] = self.thresholds.to_config()?,
             ExportKind::Epochs => {
-                args["window_s"] = json!(self.epoch_length.trim().parse::<f64>().map_err(|_| "Epoch length must be a number")?);
+                let len: f64 = self
+                    .epoch_length
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|l: &f64| (5.0..=600.0).contains(l))
+                    .ok_or("Epoch length must be 5-600 s")?;
+                args["window_s"] = json!(len);
                 args["min_usable"] = json!(self.min_usable);
             }
             _ => {}
@@ -740,13 +748,24 @@ impl App {
                 if b.files.is_empty() {
                     return Err("Choose some CSV files first".into());
                 }
-                let fs: f64 = b.fs.trim().parse().map_err(|_| "Sampling rate must be a number")?;
+                let time_col = b.time_col.trim();
+                let fs = if time_col.is_empty() {
+                    Some(
+                        b.fs.trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| (1.0..=5000.0).contains(f))
+                            .ok_or("Sampling rate must be 1-5000 Hz")?,
+                    )
+                } else {
+                    None
+                };
                 Ok((
                     "batch_csv",
                     json!({
                         "paths": b.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                         "kind": b.kind.key(), "fs": fs, "column": b.column.trim(),
-                        "time_col": b.time_col.trim(), "unit": b.unit, "config": config,
+                        "time_col": time_col, "unit": b.unit, "config": config,
                     }),
                 ))
             }
@@ -779,6 +798,10 @@ impl App {
     }
 
     fn clear_recording(&mut self, hint: &str) {
+        self.load_gen += 1;
+        self.audit_gen += 1;
+        self.busy.remove(&Job::Load);
+        self.busy.remove(&Job::Audit);
         self.recording = None;
         self.audit = None;
         self.audited_config = None;
@@ -878,7 +901,7 @@ impl App {
             Message::PnKind(k) => self.pn.kind = k,
             Message::PnLength(l) => self.pn.length = l,
             Message::PnLoad => {
-                let Ok(start) = self.pn.start.trim().parse::<f64>() else {
+                let Some(start) = self.pn.start.trim().parse::<f64>().ok().filter(|s| s.is_finite()) else {
                     self.fail("Start must be a number of seconds");
                     return Task::none();
                 };
@@ -1994,9 +2017,13 @@ mod tests {
     #[test]
     fn source_switch_clears_the_recording_with_a_hint() {
         let mut app = app();
+        let old_gen = app.load_gen;
+        app.busy.insert(Job::Load);
         let _ = app.update(Message::Source(Source::PhysioNet));
         assert!(app.recording.is_none());
         assert!(app.hint.contains("Load record"));
+        assert!(app.load_gen > old_gen);
+        assert!(!app.busy.contains(&Job::Load));
     }
 
     #[test]
@@ -2020,6 +2047,14 @@ mod tests {
         let (op, args) = app.batch_request().unwrap();
         assert_eq!(op, "batch_csv");
         assert_eq!(args["paths"], json!(["a.csv"]));
+        app.batch.fs = "NaN".into();
+        assert!(app.batch_request().is_err());
+        app.batch.time_col = "t".into();
+        let (op, args) = app.batch_request().unwrap();
+        assert_eq!(op, "batch_csv");
+        assert!(args["fs"].is_null());
+        app.batch.fs = "125".into();
+        app.batch.time_col.clear();
         app.batch.source = BatchSource::PhysioNet;
         assert!(app.batch_request().is_err());
         app.presets = vec![(

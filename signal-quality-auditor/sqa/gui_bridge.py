@@ -17,14 +17,24 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from . import PHYSIONET_PRESETS, Config, audit_long, clean_signal, inject_artefacts, load_csv, load_physionet, synth_accel
+from . import (
+    PHYSIONET_PRESETS,
+    Config,
+    audit_long,
+    clean_signal,
+    inject_artefacts,
+    load_csv,
+    load_physionet,
+    synth_accel,
+)
 from .batch import audit_many, audit_physionet
 
 KINDS = ("dropout", "clipping", "motion", "drift")
@@ -267,11 +277,12 @@ def _batch_result(df: pd.DataFrame) -> dict[str, Any]:
 def op_batch_csv(args):
     cfg = _config(args)
     items, errors = [], []
-    fs, tcol = float(args["fs"]), args.get("time_col") or None
+    tcol = args.get("time_col") or None
+    fs = None if tcol else float(args["fs"])
     for p in args["paths"]:
         name = Path(p).name
         try:
-            r = load_csv(p, args.get("column") or None, fs if not tcol else None, tcol, args.get("unit", "s"))
+            r = load_csv(p, args.get("column") or None, fs, tcol, args.get("unit", "s"))
             items.append((name, r.x, r.fs))
         except Exception as exc:
             errors.append(dict(name=name, verdict="ERROR", error=str(exc)[:200]))
@@ -344,6 +355,9 @@ def serve() -> int:
             request = json.loads(line)
         except json.JSONDecodeError as exc:
             respond({"id": None, "ok": False, "error": f"invalid JSON request: {exc}"})
+            continue
+        if not isinstance(request, dict):
+            respond({"id": None, "ok": False, "error": "request must be a JSON object"})
             continue
         respond(handle(request))
     return 0

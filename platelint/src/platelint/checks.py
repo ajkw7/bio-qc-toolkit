@@ -276,7 +276,10 @@ def check_gradient(used, sigma, meta, th):
         groups = [g["res_plane"].to_numpy() for _, g in inner.groupby(axis) if len(g) >= 2]
         if len(groups) < 3:
             continue
-        H, p = stats.kruskal(*groups)
+        if np.ptp(np.concatenate(groups)) == 0:
+            H, p = 0.0, 1.0
+        else:
+            H, p = stats.kruskal(*groups)
         n, k = sum(len(g) for g in groups), len(groups)
         eps2 = max(0.0, (H - k + 1) / (n - k))
         stat_out[f"{axis}_eps2"], stat_out[f"{axis}_p"] = float(eps2), float(p)
@@ -306,7 +309,10 @@ def check_interleave(used, sigma, meta, th) -> CheckResult:
     groups = {int(k): g["res_plane"].to_numpy() for k, g in inner.groupby("subgrid") if len(g) >= 4}
     if len(groups) < 4:
         return CheckResult("interleave", "skip", "sub-grids too sparse")
-    H, p = stats.kruskal(*groups.values())
+    if np.ptp(np.concatenate(list(groups.values()))) == 0:
+        H, p = 0.0, 1.0
+    else:
+        H, p = stats.kruskal(*groups.values())
     n, k = sum(len(g) for g in groups.values()), len(groups)
     eps2 = max(0.0, (H - k + 1) / (n - k))
     meds = {k: float(np.median(v)) for k, v in groups.items()}

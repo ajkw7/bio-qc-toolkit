@@ -170,7 +170,7 @@ impl<Message> canvas::Program<Message> for Timeline {
     fn draw(&self, _state: &bool, renderer: &Renderer, theme: &Theme, bounds: Rectangle, cursor: mouse::Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let text = fg(theme);
-        if self.duration_s <= 0.0 {
+        if !self.duration_s.is_finite() || self.duration_s <= 0.0 {
             empty(&mut frame, theme, bounds.size(), "No recording");
             return vec![frame.into_geometry()];
         }
@@ -280,7 +280,7 @@ impl Plot {
 
     fn x_bounds(&self) -> Option<(f64, f64)> {
         if let Some(r) = self.x_range {
-            return (r.1 > r.0).then_some(r);
+            return (r.0.is_finite() && r.1.is_finite() && r.1 > r.0).then_some(r);
         }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;

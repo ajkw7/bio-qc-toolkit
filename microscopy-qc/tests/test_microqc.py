@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 import synth
 import tifffile
+
 from microqc import run_qc
 from microqc.cli import main
 from microqc.io import load_image, to_float
@@ -14,7 +15,14 @@ from microqc.pipeline import assign_group
 
 def _write(tmp_path, name, arr):
     p = tmp_path / name
-    tifffile.imwrite(p, arr)
+    # >3-D stacks must say how to store the leading axes (RGB-plane storage is deprecated)
+    kw = {}
+    if arr.ndim >= 4:
+        kw = {"photometric": "minisblack"}
+    elif arr.ndim == 3 and arr.shape[0] == 3:
+        # channel-first triple: tag as RGB with separate planes (the old implicit default)
+        kw = {"photometric": "rgb", "planarconfig": "separate"}
+    tifffile.imwrite(p, arr, **kw)
     return p
 
 
@@ -415,20 +423,20 @@ def test_ome_axes_multichannel_and_dtypes(tmp_path):
     czyx = np.zeros((3, 4, 32, 32), np.uint16)
     czyx[2, 3] = 9000
     p_czyx = tmp_path / "czyx.tif"
-    tifffile.imwrite(p_czyx, czyx, metadata={"axes": "CZYX"})
+    tifffile.imwrite(p_czyx, czyx, photometric="minisblack", metadata={"axes": "CZYX"})
     assert load_image(p_czyx, channel=2, stack="max").max() == 9000
 
     tczyx = np.zeros((2, 3, 2, 32, 32), np.uint16)
     tczyx[1, 1, 1] = 4200
     p_tczyx = tmp_path / "tczyx.tif"
-    tifffile.imwrite(p_tczyx, tczyx, metadata={"axes": "TCZYX"})
+    tifffile.imwrite(p_tczyx, tczyx, photometric="minisblack", metadata={"axes": "TCZYX"})
     assert load_image(p_tczyx, channel=1, stack="max").max() == 4200
 
     # >8 channels (12-channel multiplexed TIFF)
     c12 = np.zeros((12, 64, 64), np.uint16)
     c12[10] = 1234
     p_c12 = tmp_path / "c12.tif"
-    tifffile.imwrite(p_c12, c12, metadata={"axes": "CYX"})
+    tifffile.imwrite(p_c12, c12, photometric="minisblack", metadata={"axes": "CYX"})
     assert load_image(p_c12, channel=10).max() == 1234
 
     # --channel 5 on 2-D image raises ValueError
@@ -449,7 +457,7 @@ def test_channel_all_single_pass(tmp_path):
         c0 = synth.fluorescence(10 + i)
         c1 = synth.fluorescence(20 + i, gain=0.8)
         arr = np.stack([c0, c1], axis=0)
-        tifffile.imwrite(tmp_path / f"mc_{i}.tif", arr, metadata={"axes": "CYX"})
+        tifffile.imwrite(tmp_path / f"mc_{i}.tif", arr, photometric="minisblack", metadata={"axes": "CYX"})
     df = run_qc([tmp_path], workers=1, thumbnails=False, channel="all")
     assert len(df) == 10
     assert set(df["group"]) == {"ch0", "ch1"}
@@ -678,3 +686,39 @@ def test_validate_focus_script(tmp_path):
     df["z"] = df["path"].map(lambda p: int(Path(p).stem.split("_z")[1]))
     res = vf.evaluate_focus(df, z_focus=z_focus, min_z=5)
     assert len(res["blur_z"]) == 1 and res["blur_z"][0] < -0.9
+
+
+def test_hf_ratio_and_small_image_edge_cases():
+    from microqc.metrics import illumination_fit, staining_metrics
+
+    img = to_gray(to_float(synth.fluorescence(12)), "fluorescence")
+    m = blur_metrics(img, compute_hf=True)
+    assert np.isfinite(m["log10_hf_ratio"])
+
+    tiny = np.full((6, 8), 0.25, dtype=np.float32)
+    fit = illumination_fit(tiny, "fluorescence", grid=10)
+    assert fit["surface"].shape == (33, 33) and np.isfinite(fit["ref"])
+
+    small = np.full((16, 16), 0.25, dtype=np.float32)
+    all_fg = np.ones((16, 16), dtype=bool)
+    assert not staining_metrics(small, small, "brightfield", fg=all_fg)["fg_valid"]
+    bm = blur_metrics(small, fg=all_fg)
+    assert np.isfinite(bm["log10_lap_var"])
+
+
+def test_roc_auc_tie_invariance_and_pd_na():
+    from microqc.calibrate import _parse_bad, _roc_auc
+
+    assert _parse_bad(pd.NA) == set()
+    ys = np.array([50.0, 50.0, 50.0, 50.0])
+    assert _roc_auc(np.array([True, True, False, False]), ys) == pytest.approx(0.5)
+    assert _roc_auc(np.array([False, False, True, True]), ys) == pytest.approx(0.5)
+
+
+def test_save_flatfields_handles_none_channel_and_nan_coef(tmp_path):
+    from microqc.flatfield import save_flatfields
+
+    p = _write(tmp_path, "a.tif", synth.fluorescence(1))
+    df = pd.DataFrame([{"path": str(p), "group": "g1", "channel": None, "error": None, "_illum_coef": np.nan}])
+    written = save_flatfields(df, tmp_path / "ff")
+    assert "g1" in written and written["g1"].exists()

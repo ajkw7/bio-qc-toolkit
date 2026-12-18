@@ -123,14 +123,15 @@ def save_flatfields(
             shapes = [
                 (int(r["height"]), int(r["width"]))
                 for r in rows
-                if r.get("_illum_coef") is not None and np.isfinite(r.get("height", np.nan))
+                if isinstance(r.get("_illum_coef"), (list, tuple, np.ndarray))
+                and np.isfinite(r.get("height", np.nan))
             ]
             if shapes:
                 modal_shape = Counter(shapes).most_common(1)[0][0]
                 coefs = [
                     r["_illum_coef"]
                     for r in rows
-                    if r.get("_illum_coef") is not None
+                    if isinstance(r.get("_illum_coef"), (list, tuple, np.ndarray))
                     and (int(r["height"]), int(r["width"])) == modal_shape
                 ]
                 try:
@@ -139,8 +140,9 @@ def save_flatfields(
                     flat = None
         if flat is None:
             paths = [r["path"] for r in rows]
-            has_ch = "channel" in df.columns and np.isfinite(rows[0].get("channel", np.nan))
-            ch = int(rows[0]["channel"]) if has_ch else channel
+            ch_val = rows[0].get("channel")
+            has_ch = "channel" in df.columns and ch_val is not None and np.isfinite(ch_val)
+            ch = int(ch_val) if has_ch else channel
             try:
                 flat = estimate_flatfield(
                     paths, modality, ch, stack, dark_offset=dark_offset, bit_depth=bit_depth

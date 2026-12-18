@@ -95,6 +95,8 @@ def regularise(t: np.ndarray, x: np.ndarray, fs: float | None = None, max_sample
         raise ValueError(f"t and x must have the same length ({len(t)} != {len(x)})")
     if len(t) == 0:
         raise ValueError("cannot regularise an empty recording")
+    if not np.all(np.isfinite(t)):
+        raise ValueError("timestamps must be finite")
     if len(t) == 1:
         if fs is None or fs <= 0:
             raise ValueError("need at least 2 timestamps or a positive fs")
@@ -156,7 +158,9 @@ def load_csv(src, column: str | None = None, fs: float | None = None, time_col: 
             scale = {"s": 1.0, "ms": 1e-3, "us": 1e-6}[time_unit]
             t = num_t.to_numpy(float) * scale
         else:
-            dt = pd.to_datetime(raw_t, errors="coerce", utc=False)
+            dt = pd.to_datetime(raw_t, errors="coerce", format="ISO8601")
+            if dt.notna().sum() < 0.5 * non_null:
+                dt = pd.to_datetime(raw_t, errors="coerce", format="mixed")
             valid = dt.dropna()
             if valid.empty:
                 raise ValueError(f"could not parse timestamp column {time_col!r}")
@@ -170,7 +174,10 @@ def load_csv(src, column: str | None = None, fs: float | None = None, time_col: 
             accel_fs = fs
     elif fs is None:
         raise ValueError("provide fs (Hz) or a time column")
-    elif accel_cols:
-        acc = np.column_stack([num(c) for c in accel_cols])
-        accel_fs = accel_fs or fs
+    else:
+        if not np.isfinite(fs) or fs <= 0:
+            raise ValueError(f"sampling rate fs must be positive, got {fs}")
+        if accel_cols:
+            acc = np.column_stack([num(c) for c in accel_cols])
+            accel_fs = accel_fs or fs
     return Recording(x, float(fs), str(src), column, accel=acc, accel_fs=accel_fs if acc is not None else None)

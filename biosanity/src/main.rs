@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use biosanity::{demo, dose, expr, pdb, util};
+use biosanity::{demo, dose, expr, outln, pdb, util};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::process::ExitCode;
 
@@ -31,6 +31,62 @@ enum PdbFailOn {
     High,
     Medium,
     Any,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InputScaleArg {
+    Auto,
+    Counts,
+    Linear,
+    Log,
+}
+
+impl InputScaleArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            InputScaleArg::Auto => "auto",
+            InputScaleArg::Counts => "counts",
+            InputScaleArg::Linear => "linear",
+            InputScaleArg::Log => "log",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ResponseScaleArg {
+    Auto,
+    Percent,
+    Fraction,
+}
+
+impl ResponseScaleArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            ResponseScaleArg::Auto => "auto",
+            ResponseScaleArg::Percent => "percent",
+            ResponseScaleArg::Fraction => "fraction",
+        }
+    }
+}
+
+/// Parses a finite float in (0, 1].
+fn unit_interval(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
+    if v.is_finite() && v > 0.0 && v <= 1.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be greater than 0 and at most 1, got {s}"))
+    }
+}
+
+/// Parses a finite float > 0.
+fn positive(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be greater than 0, got {s}"))
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -114,13 +170,13 @@ enum Cmd {
         #[arg(long)]
         condition_col: Option<String>,
         /// Input scale override: auto | counts | linear | log
-        #[arg(long, default_value = "auto")]
-        input_scale: String,
+        #[arg(long, value_enum, default_value_t = InputScaleArg::Auto)]
+        input_scale: InputScaleArg,
         /// Fraction of expression neighbours that must disagree with a label to flag it
-        #[arg(long, default_value_t = 0.8)]
+        #[arg(long, default_value_t = 0.8, value_parser = unit_interval)]
         knn_frac: f64,
         /// Gene-centred correlation above which two samples count as near-duplicates
-        #[arg(long, default_value_t = 0.995)]
+        #[arg(long, default_value_t = 0.995, value_parser = unit_interval)]
         dup_r: f64,
         #[arg(long)]
         html: Option<String>,
@@ -146,8 +202,8 @@ enum Cmd {
         #[arg(long)]
         resp_col: Option<String>,
         /// Response scale: auto | percent | fraction (viability, 1 = untreated control)
-        #[arg(long, default_value = "auto")]
-        scale: String,
+        #[arg(long, value_enum, default_value_t = ResponseScaleArg::Auto)]
+        scale: ResponseScaleArg,
         /// Response direction: auto | viability | inhibition
         #[arg(long, value_enum, default_value_t = DirectionArg::Auto)]
         direction: DirectionArg,
@@ -172,10 +228,10 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         boot: usize,
         /// 95% CI width (log10 units) above which the curve is rejected
-        #[arg(long, default_value_t = 1.5)]
+        #[arg(long, default_value_t = 1.5, value_parser = positive)]
         ci_fatal: f64,
         /// Multiplier on the CI half-width (calibrated; see `calibrate`)
-        #[arg(long, default_value_t = 1.7)]
+        #[arg(long, default_value_t = 1.7, value_parser = positive)]
         ci_scale: f64,
         /// Exit with code 2 if any curve reaches this verdict
         #[arg(long, value_enum)]
@@ -194,9 +250,9 @@ enum Cmd {
         fix_top: Option<f64>,
         #[arg(long, default_value_t = 100)]
         boot: usize,
-        #[arg(long, default_value_t = 1.5)]
+        #[arg(long, default_value_t = 1.5, value_parser = positive)]
         ci_fatal: f64,
-        #[arg(long, default_value_t = 1.7)]
+        #[arg(long, default_value_t = 1.7, value_parser = positive)]
         ci_scale: f64,
         /// Noise model for simulated curves
         #[arg(long, value_enum, default_value_t = NoiseModelArg::Gaussian)]
@@ -228,6 +284,9 @@ enum Cmd {
         /// Fetch the report (and coordinates) for this PDB ID instead of --report
         #[arg(long)]
         id: Option<String>,
+        /// Directory the --id downloads are written to (created if missing)
+        #[arg(long, default_value = ".")]
+        dir: String,
         /// Coordinate-only screen (clashes, B-factor outliers) for a PDB or mmCIF file
         #[arg(long)]
         coords: Option<String>,
@@ -279,9 +338,9 @@ enum Fetch {
 }
 
 fn fetch_pdb(id: &str, dir: &str) -> Result<(String, Option<String>)> {
-    let id = id.to_lowercase();
-    if id.len() != 4 {
-        bail!("PDB ID must be 4 characters");
+    let id = id.to_ascii_lowercase();
+    if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("PDB ID must be 4 letters or digits, e.g. 1abc");
     }
     std::fs::create_dir_all(dir)?;
     let mid = &id[1..3];
@@ -354,7 +413,7 @@ fn run_cli() -> Result<u8> {
                 gene_map,
                 subject_col,
                 condition_col,
-                input_scale,
+                input_scale: input_scale.as_str().to_string(),
                 knn_frac,
                 dup_r,
                 html,
@@ -402,7 +461,7 @@ fn run_cli() -> Result<u8> {
                 group_by,
                 dose_col,
                 resp_col,
-                scale,
+                scale: scale.as_str().to_string(),
                 out,
                 html,
                 json,
@@ -435,6 +494,12 @@ fn run_cli() -> Result<u8> {
             loss,
             jobs,
         } => {
+            if n == 0 {
+                bail!("--n must be at least 1");
+            }
+            if min_pts > max_pts {
+                bail!("--min-pts ({min_pts}) must not exceed --max-pts ({max_pts})");
+            }
             let cfg = dose::Cfg {
                 fix_top,
                 boot,
@@ -460,6 +525,7 @@ fn run_cli() -> Result<u8> {
         Cmd::Pdb {
             report,
             id,
+            dir,
             coords,
             min_score,
             out,
@@ -469,9 +535,18 @@ fn run_cli() -> Result<u8> {
             fail_on,
             quiet,
         } => {
+            if matches!(fail_on, Some(PdbFailOn::High | PdbFailOn::Medium))
+                && report.is_none()
+                && id.is_none()
+            {
+                bail!(
+                    "--fail-on high/medium scores residues from a validation report, so it needs --report or --id; \
+                     a --coords-only screen can only gate on --fail-on any"
+                );
+            }
             let (mut report, mut coords) = (report, coords);
             if let Some(id) = id {
-                let (r, c) = fetch_pdb(&id, ".")?;
+                let (r, c) = fetch_pdb(&id, &dir)?;
                 report = Some(r);
                 if coords.is_none() {
                     coords = c;
@@ -511,11 +586,11 @@ fn run_cli() -> Result<u8> {
         }
         Cmd::Fetch { what } => match what {
             Fetch::Geo { acc, out } => {
-                let acc = acc.to_uppercase();
-                if !acc.starts_with("GSE") || acc.len() < 4 {
+                let acc = acc.to_ascii_uppercase();
+                let digits = acc.strip_prefix("GSE").unwrap_or("");
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                     bail!("expected a GEO series accession like GSE12345");
                 }
-                let digits = &acc[3..];
                 let stub = if digits.len() <= 3 {
                     "GSEnnn".to_string()
                 } else {
@@ -523,45 +598,73 @@ fn run_cli() -> Result<u8> {
                 };
                 let base = format!("https://ftp.ncbi.nlm.nih.gov/geo/series/{stub}/{acc}");
                 std::fs::create_dir_all(&out)?;
-                let bytes = match util::get(&format!("{base}/matrix/{acc}_series_matrix.txt.gz")) {
-                    Ok(b) => b,
-                    Err(e) => bail!(
-                        "{e}\nnote: multi-platform GEO series store matrices per platform as {base}/matrix/{acc}-<GPL>_series_matrix.txt.gz"
-                    ),
+                // Single-platform series have one matrix; multi-platform series store one per
+                // platform (<acc>-<GPL>_series_matrix.txt.gz), found via the directory listing.
+                let mut fetched: Vec<(String, Vec<u8>)> = vec![];
+                match util::get(&format!("{base}/matrix/{acc}_series_matrix.txt.gz")) {
+                    Ok(b) => fetched.push((acc.clone(), b)),
+                    Err(e) => {
+                        let gpls = util::get(&format!("{base}/matrix/"))
+                            .map(|b| {
+                                util::geo_platform_matrices(&String::from_utf8_lossy(&b), &acc)
+                            })
+                            .unwrap_or_default();
+                        if gpls.is_empty() {
+                            bail!("{e}\nnote: no series matrix found under {base}/matrix/");
+                        }
+                        for gpl in gpls {
+                            let url = format!("{base}/matrix/{acc}-{gpl}_series_matrix.txt.gz");
+                            fetched.push((format!("{acc}-{gpl}"), util::get(&url)?));
+                        }
+                    }
+                }
+                let multi = fetched.len() > 1;
+                if multi {
+                    outln!(
+                        "{acc} spans {} platforms; gene IDs differ between them, so analyse each platform's samples separately",
+                        fetched.len()
+                    );
+                }
+                for (stem, bytes) in &fetched {
+                    let text = util::decode(bytes.clone())?;
+                    std::fs::write(format!("{out}/{stem}_series_matrix.txt.gz"), bytes)?;
+                    std::fs::write(format!("{out}/{stem}_meta.tsv"), expr::geo_meta(&text))?;
+                    outln!("wrote {out}/{stem}_meta.tsv");
+                }
+                let meta_name = if multi {
+                    format!("{acc}-<GPL>_meta.tsv")
+                } else {
+                    format!("{acc}_meta.tsv")
                 };
-                let text = util::decode(bytes.clone())?;
-                std::fs::write(format!("{out}/{acc}_series_matrix.txt.gz"), bytes)?;
-                std::fs::write(format!("{out}/{acc}_meta.tsv"), expr::geo_meta(&text))?;
-                println!("wrote {out}/{acc}_meta.tsv");
-                println!("RNA-seq counts are usually in the supplementary files: {base}/suppl/");
-                println!(
-                    "Download the counts table (gene symbols x samples) and run: biosanity expr --matrix <counts> --meta {out}/{acc}_meta.tsv [--sample-col title]"
+                outln!("RNA-seq counts are usually in the supplementary files: {base}/suppl/");
+                outln!(
+                    "Download the counts table (gene symbols x samples) and run: biosanity expr --matrix <counts> --meta {out}/{meta_name} [--sample-col title]"
                 );
                 Ok(0)
             }
             Fetch::Pdb { id, out } => {
                 let (r, c) = fetch_pdb(&id, &out)?;
                 match c {
-                    Some(cp) => println!("wrote {r} and {cp}"),
-                    None => println!("wrote {r}"),
+                    Some(cp) => outln!("wrote {r} and {cp}"),
+                    None => outln!("wrote {r}"),
                 }
                 Ok(0)
             }
         },
         Cmd::Demo { out } => {
             demo::write_all(&out)?;
-            println!("demo data written to {out}/ (see TRUTH.txt for the injected problems)");
-            println!("  biosanity expr --matrix {out}/expr_matrix.tsv --meta {out}/expr_meta.tsv");
-            println!("  biosanity dose --input {out}/dose.csv --group-by drug");
-            println!(
+            outln!("demo data written to {out}/ (see TRUTH.txt for the injected problems)");
+            outln!("  biosanity expr --matrix {out}/expr_matrix.tsv --meta {out}/expr_meta.tsv");
+            outln!("  biosanity dose --input {out}/dose.csv --group-by drug");
+            outln!(
                 "  biosanity expr --matrix {out}/paired_matrix.tsv --meta {out}/paired_meta.tsv --subject-col subject"
             );
-            println!(
+            outln!(
                 "  biosanity expr --matrix {out}/clean_matrix.tsv --meta {out}/clean_meta.tsv   (negative control)"
             );
-            println!("  biosanity pdb --report {out}/1xyz_validation.xml --coords {out}/toy.pdb");
-            println!("  biosanity pdb --report {out}/2abc_nmr_validation.xml");
-            println!("  biosanity pdb --coords {out}/toy_h.pdb");
+            outln!("  biosanity pdb --report {out}/1xyz_validation.xml --coords {out}/toy.pdb");
+            outln!("  biosanity pdb --report {out}/2abc_nmr_validation.xml");
+            outln!("  biosanity pdb --coords {out}/toy_h.pdb");
             Ok(0)
         }
     }

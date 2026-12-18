@@ -133,7 +133,7 @@ def read_matrix(src, value_name: str = "value", plate_id: str | None = None) -> 
             title, header_seen, current = None, False, []
             continue
         nums = [c for c in cells[1:] if c]
-        is_header = nums and all(c.isdigit() for c in nums) and int(nums[0]) >= 1 and not cells[0].strip().isalpha()
+        is_header = nums and all(c.isdigit() and int(c) >= 1 for c in nums) and not cells[0].strip().isalpha()
         if is_header and not header_seen:
             header_seen = True
             current = [cells]
@@ -151,7 +151,7 @@ def read_matrix(src, value_name: str = "value", plate_id: str | None = None) -> 
     frames = []
     for k, (t, block) in enumerate(blocks):
         header, body = block[0], block[1:]
-        col_map = [(idx, int(h) - 1) for idx, h in enumerate(header[1:], start=1) if h.isdigit()]
+        col_map = [(idx, int(h) - 1) for idx, h in enumerate(header[1:], start=1) if h.isdigit() and int(h) >= 1]
         records = []
         for line in body:
             lab = line[0]
@@ -188,8 +188,12 @@ def read_tidy(src, value_col: str = "value", well_col: str | None = None,
         value_col = low[value_col.lower()]
     if value_col not in d.columns:
         raise ValueError(f"value column {value_col!r} not found; columns are {list(d.columns)}")
+    if value_col != "value" and "value" in d.columns:
+        d = d.drop(columns=["value"])
     d = d.rename(columns={value_col: "value"})
     if plate_col:
+        if plate_col != "plate_id" and "plate_id" in d.columns:
+            d = d.drop(columns=["plate_id"])
         d = d.rename(columns={plate_col: "plate_id"})
     if "plate_id" not in d.columns:
         d["plate_id"] = "plate1"
@@ -263,6 +267,8 @@ def prepare(df: pd.DataFrame, size: int | None = None) -> dict[str, tuple[pd.Dat
         if dups.any():
             bad_wells = sorted({well_name(int(r), int(c)) for r, c in g.loc[dups, ["row", "col"]].to_numpy()})
             raise ValueError(f"Plate {pid!r} contains duplicate wells: {', '.join(bad_wells[:10])}")
-        g = g.dropna(subset=["value"])
+        vals = pd.to_numeric(g["value"], errors="coerce")
+        g = g.loc[np.isfinite(vals)].copy()
+        g["value"] = vals.loc[g.index]
         out[str(pid)] = (annotate(g, fmt).reset_index(drop=True), fmt)
     return out

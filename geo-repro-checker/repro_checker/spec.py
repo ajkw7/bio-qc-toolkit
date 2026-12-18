@@ -158,7 +158,10 @@ def _parse_alpha(raw: str) -> float | None:
         return float(s[:-1]) / 100.0
     m = re.fullmatch(r"10\^?(-?\d+)", s)
     if m:
-        return 10.0 ** int(m.group(1))
+        try:
+            return 10.0 ** int(m.group(1))
+        except OverflowError:
+            return None
     return float(s)
 
 
@@ -358,6 +361,21 @@ def resolve_config(spec: MethodsSpec, log: AmbiguityLog, extra_hints: list | Non
     if not (0.0 <= max_miss < 1.0):
         raise ReproError(f"preprocessing.max_missing: {max_miss!r} must be in [0, 1).")
     cfg["preprocessing.max_missing"] = max_miss
+    for key, lo, hi, strict_lo in (("statistics.alpha", 0.0, 1.0, True), ("statistics.lfc_threshold", 0.0, math.inf, False)):
+        raw_v = cfg[key]
+        if isinstance(raw_v, bool):
+            raise ReproError(f"{key}: {raw_v!r} must be a number.")
+        try:
+            val = float(raw_v)
+        except (TypeError, ValueError) as exc:
+            raise ReproError(f"{key}: {raw_v!r} must be a number.") from exc
+        if not math.isfinite(val) or (val <= lo if strict_lo else val < lo) or val > hi:
+            bound = f"({lo}, {hi}]" if strict_lo else f">= {lo}"
+            raise ReproError(f"{key}: {val!r} must be {bound}.")
+        cfg[key] = val
+    raw_top = cfg["figure.top_labels"]
+    if isinstance(raw_top, bool) or not isinstance(raw_top, int) or raw_top < 0:
+        raise ReproError(f"figure.top_labels: {raw_top!r} must be a non-negative integer.")
     cov = cfg["statistics.covariates"]
     cfg["statistics.covariates"] = [cov] if isinstance(cov, str) else list(cov or [])
     if cfg["statistics.paired_by"] in (None, False, ""):

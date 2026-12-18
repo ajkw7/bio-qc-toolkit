@@ -31,7 +31,7 @@ SAT_THRESHOLDS = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1]
 
 
 def _parse_bad(cell) -> set:
-    if cell is None or (isinstance(cell, float) and np.isnan(cell)):
+    if cell is None or pd.isna(cell):
         return set()
     words = {w for w in re.split(r"[;, ]+", str(cell).strip().lower()) if w}
     unknown = words - set(ALL_LABELS) - {"good", "ok", "none"}
@@ -51,10 +51,12 @@ def _roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
         return float("nan")
     order = np.argsort(-ys, kind="mergesort")
     yt_sorted = yt[order]
+    ys_sorted = ys[order]
     tps = np.cumsum(yt_sorted)
     fps = np.cumsum(~yt_sorted)
-    tpr = np.r_[0.0, tps / n_pos]
-    fpr = np.r_[0.0, fps / n_neg]
+    distinct = np.r_[np.nonzero(np.diff(ys_sorted))[0], len(ys_sorted) - 1]
+    tpr = np.r_[0.0, tps[distinct] / n_pos]
+    fpr = np.r_[0.0, fps[distinct] / n_neg]
     return float(np.trapezoid(tpr, fpr) if hasattr(np, "trapezoid") else np.trapz(tpr, fpr))
 
 

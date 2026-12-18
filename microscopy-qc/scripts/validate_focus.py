@@ -24,9 +24,10 @@ from pathlib import Path
 from typing import Dict
 
 import numpy as np
+from scipy.stats import spearmanr
+
 from microqc import run_qc
 from microqc.io import find_images
-from scipy.stats import spearmanr
 
 
 def evaluate_focus(df, z_focus: int, min_z: int = 5) -> Dict[str, np.ndarray]:

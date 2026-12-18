@@ -107,3 +107,22 @@ def test_threshold_is_configurable():
     strict = audit(xa, 250, "ecg", Config(min_periodicity=0.9)).summary["artefact_fraction"]["motion"]
     lax = audit(xa, 250, "ecg", Config(min_periodicity=0.05, amp_z_high=50, max_hf_ratio=0.99)).summary["artefact_fraction"]["motion"]
     assert strict > lax
+
+
+def test_invalid_fs_and_window_params_raise(tmp_path):
+    _, x = clean_signal("ecg", 20, 100, seed=1)
+    with pytest.raises(ValueError):
+        audit(x, 0.0, "ecg")
+    with pytest.raises(ValueError):
+        audit(x, float("nan"), "ecg")
+    res = audit(x, 100.0, "ecg")
+    with pytest.raises(ValueError):
+        res.usable_windows(window_s=0.0)
+    with pytest.raises(ValueError):
+        res.usable_windows(window_s=10.0, step_s=-1.0)
+    with pytest.raises(ValueError):
+        regularise(np.array([0.0, np.nan, 2.0]), np.array([1.0, 2.0, 3.0]), 100.0)
+    p = tmp_path / "bad_fs.csv"
+    pd.DataFrame({"v": x}).to_csv(p, index=False)
+    with pytest.raises(ValueError):
+        load_csv(p, fs=0.0)

@@ -55,7 +55,10 @@ def parse_well(name: str) -> tuple[int, int]:
     m = _WELL_RE.match(str(name))
     if not m:
         raise ValueError(f"Cannot parse well name {name!r}")
-    return letters_to_row(m.group(1)), int(m.group(2)) - 1
+    col = int(m.group(2))
+    if col < 1:
+        raise ValueError(f"Cannot parse well name {name!r}")
+    return letters_to_row(m.group(1)), col - 1
 
 
 def well_name(row: int, col: int) -> str:
