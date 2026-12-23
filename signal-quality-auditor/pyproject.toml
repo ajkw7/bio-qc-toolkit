@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
 
 [project]
 name = "signal-quality-auditor"
@@ -8,19 +8,22 @@ version = "0.2.0"
 description = "Signal quality auditor for ECG/PPG: flags motion artefacts, dropouts, clipping and sensor drift before analysis"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["numpy>=1.26", "scipy>=1.11", "pandas>=2.0"]
 
 [project.optional-dependencies]
 physionet = ["wfdb>=4.1"]
+
+[dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.8"]
-all = ["wfdb>=4.1", "pytest>=8.0", "ruff>=0.8"]
 
 [project.scripts]
 sqa = "sqa.__main__:main"
 
-[tool.setuptools.packages.find]
-include = ["sqa*"]
+[tool.uv.build-backend]
+module-root = ""
+module-name = "sqa"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

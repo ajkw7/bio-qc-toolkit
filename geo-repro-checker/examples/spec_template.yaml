@@ -7,13 +7,13 @@ paper:
   title: "Title of the paper"
   figure: "Figure 2B"
   # Paste the methods paragraph(s) verbatim. The checker scans them for hints (test, FDR,
-  # fold-change cut-off, normalisation, ...) and flags what it cannot do (ComBat / surrogate
-  # variables, count-based RNA-seq tools, re-processing from CEL files).
+  # fold-change cut-off, normalisation, ...) and flags what it cannot do (for example
+  # the count models of DESeq2 and edgeR).
   methods_text: >
     Differential expression was assessed with a t-test. Genes with p < 0.05 and
     fold change > 2 were considered significant.
   # extract: llm            # also let an LLM propose parameters; every proposal must quote the text
-  #                         # verbatim to be accepted (needs `pip install anthropic` and ANTHROPIC_API_KEY)
+  #                         # verbatim to be accepted (needs `uv sync --extra llm` and ANTHROPIC_API_KEY)
 
   # Numbers and lists the paper gives about the figure. "Reproduced" is judged against these.
   # The more specific, the better the checker can tell analysis choices apart.
@@ -37,6 +37,11 @@ geo:
   # soft_path: GSE12345_family.soft.gz   # use a local file instead (works offline)
   # cache_dir: geo_cache
   # platform: GPL570         # only needed when the series mixes platforms
+  # source: auto             # auto | submitted | counts | cel
+  # counts_file: counts.txt  # RNA-seq: a local table, or part of the name of one supplementary file
+  # sample_map: map.csv      # table column name, GSM accession; only if the columns cannot be matched
+  # cdf_path: chip.cdf       # source: cel needs the array's CDF (or a CSV of probeset_id, x, y)
+  # cel_dir: cels/           # local CEL files; downloaded from GEO if left out
 
 groups:
   column: tissue             # a characteristics key, or title / source_name / description
@@ -55,6 +60,9 @@ preprocessing:
   # filter: none             # none | low_expression
   # probe_collapse: max_mean # max_mean | mean | median | first
   # gene_column: Gene Symbol
+  # batch_correction: none   # none | combat | sva
+  # batch_field: batch       # metadata field that names the batch (combat)
+  # n_sv: auto               # number of surrogate variables (sva)
 statistics:
   # test: welch              # welch | student | limma_like | mannwhitney
   # multiple_testing: BH     # BH | bonferroni | none

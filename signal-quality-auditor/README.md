@@ -2,15 +2,15 @@
 
 Pre-analysis quality checker for single-channel ECG and PPG recordings (Python, NumPy/SciPy, pandas, `wfdb`) with a native Rust [iced](https://iced.rs) desktop GUI. Flags **dropouts, clipping, motion noise, and sensor drift**, and extracts clean segments.
 
-## Quick Start
+## Quick start
 
 ```sh
-pip install -e ".[all]"                 # or: pip install -r requirements.txt
+uv sync --extra physionet
 cargo run --release --manifest-path gui/Cargo.toml   # iced desktop GUI (single recording + batch)
-python -m sqa audit rec.csv --fs 125 --kind ppg --out report.json
-python -m sqa batch recordings/ --kind ecg --fs 250 --jobs 4 --out summary.csv
-python -m sqa validate --selftest       # offline synthetic pipeline check
-pytest                                  # 61 tests
+uv run python -m sqa audit rec.csv --fs 125 --kind ppg --out report.json
+uv run python -m sqa batch recordings/ --kind ecg --fs 250 --jobs 4 --out summary.csv
+uv run python -m sqa validate --selftest       # offline synthetic pipeline check
+uv run pytest                                  # tests
 ```
 
 ```python
@@ -26,7 +26,7 @@ for start_s, chunk in res.clean_chunks(rec.x): ...  # clean stretches >= 10 s
 res.usable_windows(30, min_usable=0.9)  # 30 s windows safe for HRV / rate estimation
 ```
 
-## Detectors and Verdicts
+## Detectors and verdicts
 
 | Artefact | Detection Method | Label |
 | --- | --- | --- |
@@ -37,9 +37,29 @@ res.usable_windows(30, min_usable=0.9)  # 30 s windows safe for HRV / rate estim
 | **Fast baseline wander** | 2 s bin baselines `> 0.5×` typical amplitude from 30 s rolling median | `drift` |
 | **Slow sensor drift** | Record-level Theil–Sen trend of baseline and log-amplitude over clean bins (Kendall-tau significance; does not mask samples) | `drift` |
 
-Verdicts: **PASS** (`>= 90%` usable, no slow drift), **FAIL** (`< 60%` usable, or `< 30%` in `>= 10` s stretches), else **REVIEW**. Settings serialize via `sqa.Config` (`save`/`load` JSON; `Config.for_kind("ecg" | "ppg")` for modality presets). `load_csv` supports numeric and ISO-8601 timestamps, and `batch` accepts `--accel-cols` / `--chunk-s`.
+Verdicts: **PASS** (`>= 90%` usable, no slow drift), **FAIL** (`< 60%` usable, or `< 30%` in `>= 10` s stretches), else **REVIEW**. Settings serialize via `sqa.Config` (`save`/`load` JSON; `Config.for_kind("ecg" | "ppg")` for modality presets). `load_csv` supports numeric and ISO-8601 timestamps, and `batch` accepts `--accel-cols` / `--chunk-s`. Without `--column` the first numeric column that is not a time or sample-number column is used. The sampling rate is estimated from the timestamps even when they are rounded (700 Hz in whole milliseconds); stamps too coarse for that need `--fs`. `audit` exits `2` on FAIL, and `batch` exits `2` if any file is FAIL or ERROR.
 
-## Validation and Limits
+## Validation
+
+### Real recordings
+
+`uv run python -m sqa validate --tune` (add `--data-dir` to read local copies), default thresholds:
+
+- **NSTDB 118/119**: usable fraction falls as noise rises, 0.96 / 0.87 at 24 dB to 0.66 / 0.62 at −6 dB (Spearman 0.90).
+- **Recorded noise mixed into 12 MIT-BIH records** (`em`, `ma`, `bw`; 5 min each):
+
+  | SNR | Recall em / ma / bw | Precision em / ma / bw |
+  | --- | --- | --- |
+  | 6 dB | 0.19 / 0.16 / 0.11 | 0.66 / 0.51 / 0.41 |
+  | 0 dB | 0.39 / 0.33 / 0.34 | 0.76 / 0.66 / 0.72 |
+  | −6 dB | 0.90 / 0.69 / 0.75 | 0.80 / 0.82 / 0.84 |
+
+  Noise weaker than the ECG is mostly not flagged. Precision is lower than on synthetic signals, partly because these records contain artefacts of their own that count as false alarms here.
+- **BIDMC PPG** (53 records, no ground truth): 40 `PASS`, 13 `REVIEW`, 0 `FAIL`.
+- **Wrist PPG with accelerometer** (19 PhysioNet `wrist` records): usable PPG is 9–92% while walking and 3–24% while running. `accel_channels` loads and is used, but **the accelerometer threshold is relative to the same recording**, so someone who runs throughout is never flagged by it (0% in all five running records); the PPG checks catch those instead. Set `accel_abs` (accelerometer units) if the wearer may move for most of a recording.
+- **Tuning**: thresholds picked on 12 patients and tested on 12 others, with separate halves of the noise recordings, raised held-out F1.5 only from 0.617 to 0.622 and discarded up to 4.5% more of a clean record. The defaults stay, and no `tuned_ecg.json` ships.
+
+### Synthetic signals
 
 Tested on synthetic ECG (250/360 Hz) and PPG (125/64 Hz), 8 seeds each:
 
@@ -56,17 +76,8 @@ Sample-level recall on mixed 0.5–8 Hz electrode-motion noise (precision ~1.0; 
 | 0 dB | 0.35 / 0.31 | 0.91 |
 | -6 dB | 0.99 / 1.00 | 1.00 |
 
-- **Not validated on real PhysioNet recordings**: physionet.org was unreachable during development, so NSTDB, BIDMC, MIT-BIH loaders, and `accel_channels` have not run end-to-end on real data. Run online (`--tune` fits and scores on the same records; hold out test records before deploying `tuned_ecg.json`):
-
-```sh
-python -m sqa validate --duration 600 --out validation/          # NSTDB 118/119, MIT-BIH em/ma/bw, BIDMC PPG
-python -m sqa validate --tune --out validation/                  # coordinate-descent F-beta tuning -> tuned_ecg.json
-```
-
-- **Limitations**: Mismatched `kind` (ECG vs PPG) yields invalid flags; `> 50%` artefact corrupts median/MAD baselines; slow wander (`< 0.5` Hz) below `0.5×` amplitude is ignored; windows with `> 10%` dropout/clipping skip motion checks; constant disconnect values not in `sentinel_values` look like clipping; single-channel pre-screen only.
-
 ## Layout
 
 - `sqa/`: `detectors.py`, `audit.py`, `batch.py`, `benchmark.py`, `tune.py`, `validate.py`, `synth.py`, `io.py`, `__main__.py`
-- `gui/`: iced desktop GUI (Rust). It talks to `sqa/gui_bridge.py` via `python -m sqa gui-bridge` (JSON lines). Set `SQA_PYTHON` to pick the interpreter, which must have the package dependencies installed. Otherwise it tries `sqa`, `python`, `py`.
-- `tests/`: 61 pytest tests
+- `gui/`: iced desktop GUI (Rust). It talks to `sqa/gui_bridge.py` via `python -m sqa gui-bridge` (JSON lines). Set `SQA_PYTHON` to pick the interpreter, which must have the package dependencies installed. Otherwise it tries `sqa`, `python`, `py`; `uv run cargo run --release --manifest-path gui/Cargo.toml` starts it with the project's environment.
+- `tests/`: pytest tests

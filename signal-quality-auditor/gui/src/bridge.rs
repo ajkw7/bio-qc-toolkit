@@ -135,7 +135,7 @@ fn start() -> Result<Process, String> {
         }
     }
     Err(format!(
-        "Could not start the sqa bridge. Install the package (pip install -e .) or set SQA_PYTHON to a \
+        "Could not start the sqa bridge. Start the app with `uv run` or set SQA_PYTHON to a \
          Python that has numpy, scipy and pandas.\n{}",
         errors.join("\n")
     ))

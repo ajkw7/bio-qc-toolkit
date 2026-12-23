@@ -60,7 +60,7 @@ def test_sentinel_zero_is_dropout_not_clipping():
         x[a * fs : b * fs] = 0.0
     r = audit(x, fs, "ppg")                                 # default sentinel: 0.0
     assert r.masks["dropout"][20 * fs : 22 * fs].mean() > 0.9 and r.masks["clipping"].sum() == 0
-    r2 = audit(x, fs, "ppg", Config(sentinel_values=()))    # without telling it, it looks like a rail
+    r2 = audit(x, fs, "ppg", Config(sentinel_values=(), auto_detect_disconnect=False))  # disabled sentinel + disconnect detection
     assert r2.masks["clipping"][20 * fs : 22 * fs].mean() > 0.9
 
 
@@ -167,7 +167,7 @@ def test_audit_many_and_cli_batch(tmp_path, capsys):
     _, x = clean_signal("ecg", 60, 250, seed=1)
     assert audit_many([("one", x, 250)], "ecg")["verdict"].tolist() == ["PASS"]
     out = tmp_path / "summary.csv"
-    assert cli_main(["batch", str(tmp_path), "--kind", "ppg", "--fs", str(fs), "--out", str(out)]) == 0
+    assert cli_main(["batch", str(tmp_path), "--kind", "ppg", "--fs", str(fs), "--out", str(out)]) == 2, "FAIL and ERROR files"
     assert "ERROR" in capsys.readouterr().out and len(pd.read_csv(out)) == 4
 
 

@@ -30,6 +30,7 @@ class Config:
     flat_eps_rel: float = 1e-4     # "constant" = |diff| <= eps_rel * (p99 - p1)
     sentinel_values: tuple = (0.0,)  # constant levels that mean "no data" for your device;
                                      # a run at one of these is always dropout, never clipping
+    auto_detect_disconnect: bool = True  # classify abrupt isolated constant plateaus as dropout
     # --- clipping ----------------------------------------------------------
     clip_min_samples: int = 4      # identical consecutive samples counted as a rail contact
     clip_min_s: float = 0.015      # minimum rail duration in seconds
@@ -40,7 +41,8 @@ class Config:
     # --- analysis windows --------------------------------------------------
     win_s: float = 4.0
     hop_s: float = 1.0
-    max_invalid_frac: float = 0.10  # windows with more dropout/clip than this are not scored
+    max_invalid_frac: float = 0.10  # clean-window threshold for reference baseline estimation
+    score_max_invalid_frac: float = 0.60  # windows up to this invalid frac are still scored on valid samples
     # --- motion / noise ----------------------------------------------------
     use_beat_sqi: bool = True      # beat-template correlation (robust to arrhythmia)
     min_beat_corr: float = 0.80    # median beat-to-template correlation in a window
@@ -58,6 +60,8 @@ class Config:
     # --- drift -------------------------------------------------------------
     drift_bin_s: float = 2.0
     wander_rel: float = 0.5        # fast baseline excursion, in units of typical amplitude
+    wander_rel_min: float = 0.25   # lower amplitude floor when adaptive z-score confirms slow wander
+    wander_z: float = 7.5          # robust z-score threshold for sub-0.5x slow baseline wander
     wander_ref_s: float = 30.0     # rolling-median window that defines "normal" baseline
     trend_baseline_rel: float = 0.5  # slow baseline shift over the record, in amplitudes
     trend_amp_rel: float = 0.3     # slow gain change over the record (fraction)
@@ -180,6 +184,34 @@ def hf_ratio_batch(M: np.ndarray, fs: float, cut_hz: float) -> np.ndarray:
     return np.divide(hf, tot, out=np.zeros_like(hf), where=tot > 0)
 
 
+def detect_modality(x: np.ndarray, bad: np.ndarray, fs: float) -> dict:
+    """Infer whether a signal looks like ECG or PPG from clean spectral and kurtosis features."""
+    xf = fill_invalid(np.asarray(x, float), np.asarray(bad, bool))
+    valid = ~np.asarray(bad, bool)
+    if valid.sum() < max(16, int(2 * fs)) or fs <= 12.0:
+        return dict(inferred="unknown", confidence=0.0, hf_lf_ratio=0.0, kurtosis=0.0)
+    bp = bandpass(xf, fs, 0.5, min(40.0, 0.45 * fs))
+    v = bp[valid]
+    if v.size < 16 or float(np.std(v)) <= 1e-12:
+        return dict(inferred="unknown", confidence=0.0, hf_lf_ratio=0.0, kurtosis=0.0)
+    P = np.abs(np.fft.rfft((v - np.mean(v)) * np.hanning(v.size))) ** 2
+    freqs = np.fft.rfftfreq(v.size, 1.0 / fs)
+    lf = float(P[(freqs >= 0.5) & (freqs < 5.0)].sum())
+    hf = float(P[(freqs >= 5.0) & (freqs <= min(25.0, 0.45 * fs))].sum())
+    ratio = hf / lf if lf > 1e-12 else 0.0
+    kurt = float(stats.kurtosis(v, fisher=True))
+    # ECG has sharp QRS complexes (high 5-25 Hz energy & high excess kurtosis); PPG is smooth.
+    ecg_score = (1.0 if ratio > 0.15 else 0.0) + (1.0 if kurt > 4.5 else 0.0)
+    if ratio > 0.25 or kurt > 6.5:
+        inferred, conf = "ecg", min(1.0, 0.6 + 0.2 * ecg_score)
+    elif ratio < 0.08 and kurt < 3.5:
+        inferred, conf = "ppg", min(1.0, 0.7 + 0.15 * (1.0 - ratio / 0.08))
+    else:
+        inferred = "ecg" if ecg_score >= 1.0 else "ppg"
+        conf = 0.55
+    return dict(inferred=inferred, confidence=float(conf), hf_lf_ratio=float(ratio), kurtosis=kurt)
+
+
 def hf_ratio(x: np.ndarray, fs: float, cut_hz: float) -> float:
     return float(hf_ratio_batch(x[None, :], fs, cut_hz)[0])
 
@@ -246,8 +278,36 @@ def detect_dropout_clipping(x: np.ndarray, fs: float, cfg: Config):
         cur.append(r)
     if cur:
         clusters.append(cur)
+    non_const = finite.copy()
+    if cfg.auto_detect_disconnect and clusters:
+        diffs = np.abs(np.diff(non_const))
+        mad_diff = float(1.4826 * np.median(np.abs(diffs - np.median(diffs)))) if diffs.size else 0.0
+        step_thr = max(0.20 * rng, 8.0 * mad_diff)
+        # Compute envelope on samples not inside any candidate long plateau.
+        in_long = np.zeros(n, bool)
+        for a, b, _, is_long in found:
+            if is_long:
+                in_long[a:b] = True
+        env_vals = x[~nan & ~in_long]
+        env_lo, env_hi = (np.percentile(env_vals, [0.5, 99.5]) if env_vals.size >= 10 else (p1, p99))
     for cl in clusters:
-        if len(cl) >= cfg.clip_min_runs:
+        if len(cl) < cfg.clip_min_runs:
+            continue
+        is_disconnect = False
+        if cfg.auto_detect_disconnect and all(is_long for _, _, _, is_long in cl):
+            abrupt = 0
+            for a, b, lvl, _ in cl:
+                left_jump = abs(float(x[a - 1]) - lvl) if (a > 0 and np.isfinite(x[a - 1])) else 0.0
+                right_jump = abs(float(x[b]) - lvl) if (b < n and np.isfinite(x[b])) else 0.0
+                isolated = (lvl < env_lo - 0.25 * rng) or (lvl > env_hi + 0.25 * rng)
+                if max(left_jump, right_jump) > step_thr or isolated:
+                    abrupt += 1
+            if abrupt == len(cl):
+                is_disconnect = True
+        if is_disconnect:
+            for a, b, _, _ in cl:
+                flat[a:b] = True
+        else:
             for a, b, _, _ in cl:
                 clip[a:b] = True
 
@@ -314,7 +374,14 @@ def beat_correlations(bp: np.ndarray, beats: np.ndarray, fs: float, kind: str):
     T = T / np.where(tsd > 0, tsd, 1.0)
     corr_local = (M * T).mean(axis=1)
     if len(b) >= 15:
-        keep = ptp <= 1.8 * np.median(ptp)
+        # Anchor global template on the most mutually coherent beats (resistant to >50% corruption).
+        top_n = max(5, int(np.ceil(0.30 * len(b))))
+        coh_order = np.argsort(corr_local)[::-1][:top_n]
+        keep = np.zeros(len(b), dtype=bool)
+        keep[coh_order] = True
+        if float(np.median(corr_local[keep])) < 0.5:
+            q_lo = np.percentile(ptp, 40)
+            keep = ptp <= max(q_lo, np.min(ptp) * 1.1)
         if keep.sum() < 5:
             keep = np.ones(len(b), dtype=bool)
         Tg = np.median(M[keep], axis=0)
@@ -377,9 +444,13 @@ def _detect_motion(xf: np.ndarray, bad: np.ndarray, fs: float, kind: str, cfg: C
     starts = _window_starts(n, W, H)
     cs = np.concatenate(([0], np.cumsum(bad)))
     invalid = (cs[starts + W] - cs[starts]) / W
-    elig = np.flatnonzero(invalid <= cfg.max_invalid_frac)
+    elig = np.flatnonzero(invalid <= cfg.score_max_invalid_frac)
     if elig.size == 0:
         return motion, low_amp, reasons, pd.DataFrame(), bp
+
+    # Precompute high-pass / total-band signals for gap-safe RMS ratio on partially invalid windows.
+    hp_sig = signal.sosfiltfilt(signal.butter(2, hf_cut / (fs / 2), btype="high", output="sos"), xf) if use_hf else None
+    tot_sig = signal.sosfiltfilt(signal.butter(2, 0.5 / (fs / 2), btype="high", output="sos"), xf) if (use_hf and fs > 2.0) else None
 
     # ---- batched per-window features (chunked to bound memory) ----------------------
     rng_ = np.zeros(len(elig))
@@ -389,6 +460,7 @@ def _detect_motion(xf: np.ndarray, bad: np.ndarray, fs: float, kind: str, cfg: C
     offs = np.arange(W)[None, :]
     for k in range(0, len(elig), chunk):
         st = starts[elig[k : k + chunk]]
+        inv_k = invalid[elig[k : k + chunk]]
         idx = st[:, None] + offs
         Mb = bp[idx]
         lo_, hi_ = np.percentile(Mb, [1, 99], axis=1)
@@ -396,6 +468,26 @@ def _detect_motion(xf: np.ndarray, bad: np.ndarray, fs: float, kind: str, cfg: C
         per[k : k + chunk] = periodicity_batch(sig_for_periodicity[idx], fs)
         if use_hf:
             hfr[k : k + chunk] = hf_ratio_batch(xf[idx], fs, hf_cut)
+        # Recompute features strictly on valid samples for windows with > max_invalid_frac bad samples.
+        for j_local in np.flatnonzero(inv_k > cfg.max_invalid_frac):
+            gj = k + j_local
+            s0 = int(st[j_local])
+            vm = ~bad[s0 : s0 + W]
+            if vm.sum() >= 8:
+                vb = bp[s0 : s0 + W][vm]
+                lo_v, hi_v = np.percentile(vb, [1, 99])
+                rng_[gj] = max(float(hi_v - lo_v), 1e-12)
+                if use_hf and hp_sig is not None and tot_sig is not None:
+                    hp_e = float(np.mean(hp_sig[s0 : s0 + W][vm] ** 2))
+                    tot_e = float(np.mean(tot_sig[s0 : s0 + W][vm] ** 2))
+                    hfr[gj] = hp_e / tot_e if tot_e > 1e-12 else 0.0
+                # Evaluate periodicity on the longest contiguous valid run if >= 2 s.
+                vs, ve = runs(vm)
+                if len(vs):
+                    best_r = int(np.argmax(ve - vs))
+                    if (ve[best_r] - vs[best_r]) >= int(2.0 * fs):
+                        seg_p = sig_for_periodicity[s0 + vs[best_r] : s0 + ve[best_r]]
+                        per[gj] = float(periodicity_batch(seg_p[None, :], fs)[0])
 
     # ---- beat-shape features -----------------------------------------------------
     beats = detect_beats(kind, bp, env, fs)
@@ -426,8 +518,14 @@ def _detect_motion(xf: np.ndarray, bad: np.ndarray, fs: float, kind: str, cfg: C
     f_hf = feats["hf_ratio"] > hf_thr
 
     lr = np.log(feats["range"].to_numpy())
-    ref = (~(shape_bad | per_bad | f_hf)).to_numpy()
-    lr_ref = lr[ref] if ref.sum() >= max(5, int(0.10 * len(lr))) else lr
+    inv_elig = invalid[elig]
+    ref = ((~(shape_bad | per_bad | f_hf)).to_numpy()) & (inv_elig <= cfg.max_invalid_frac)
+    if ref.sum() >= max(3, int(0.05 * len(lr))):
+        lr_ref = lr[ref]
+    else:
+        # Fallback for >50% corrupted records: use the lower quartile of clean-ish ranges.
+        q25 = np.percentile(lr, 25)
+        lr_ref = lr[lr <= q25] if (lr <= q25).sum() >= 3 else lr
     med = np.median(lr_ref)
     mad = max(1.4826 * np.median(np.abs(lr_ref - med)), cfg.amp_mad_floor)
     feats["amp_z"] = (lr - med) / mad
@@ -495,8 +593,19 @@ def detect_accel_motion(accel, accel_fs: float, n: int, fs: float, cfg: Config):
     if not good_bin.any():
         return mask, info
     lr = np.log(rms[good_bin] + 1e-9)
-    med = np.median(lr)
-    mad = max(1.4826 * np.median(np.abs(lr - med)), 2 * cfg.amp_mad_floor)
+    # Use lower-quantile baseline only when the recording shows high activity (>50% active),
+    # avoiding false triggers on zero-noise filter ringing.
+    q20, q50, _q75 = np.percentile(lr, [20, 50, 75])
+    lower_half = lr[lr <= q50]
+    mad_low = float(1.4826 * np.median(np.abs(lower_half - np.median(lower_half))))
+    # Only engage lower-quantile baseline when >50% of the record is genuinely active
+    # (median RMS well above numerical zero-noise filter ringing).
+    if float(np.median(rms[good_bin])) > 0.05 and (q50 - q20) > 1.5 and mad_low < 1.0:
+        med = float(q20)
+        mad = max(mad_low, 2 * cfg.amp_mad_floor)
+    else:
+        med = float(q50)
+        mad = max(1.4826 * float(np.median(np.abs(lr - med))), 2 * cfg.amp_mad_floor)
     act = np.zeros(nb, bool)
     act[good_bin] = (lr - med) / mad > cfg.accel_z
     if cfg.accel_abs is not None:
@@ -542,20 +651,49 @@ def bin_stats(x: np.ndarray, bp: np.ndarray, excluded: np.ndarray, fs: float, cf
 
 
 def mark_wander(bins: pd.DataFrame, cfg: Config) -> np.ndarray:
-    """Bins whose baseline deviates from its rolling median by > wander_rel * typical amplitude."""
+    """Bins whose baseline deviates from dual-scale rolling medians.
+
+    Catches both large fast excursions (`> wander_rel * ref_amp`) and moderate
+    slow `<0.5 Hz` wander (`0.20..0.50 * ref_amp`) when statistically elevated
+    above the quiescent baseline floor.
+    """
     good = bins["amp"].notna().to_numpy()
     if good.sum() < 10:
         return np.zeros(len(bins), bool)
     base = bins["baseline"].to_numpy()
-    ref_amp = float(np.nanmedian(bins["amp"].to_numpy()[good]))
-    k = max(3, int(cfg.wander_ref_s / cfg.drift_bin_s) | 1)
-    rm = pd.Series(np.where(good, base, np.nan)).rolling(k, center=True, min_periods=3).median().to_numpy()
-    dev = np.abs(base - rm)
-    if "base_p05" in bins and "base_p95" in bins:
-        p05 = bins["base_p05"].to_numpy()
-        p95 = bins["base_p95"].to_numpy()
-        dev = np.fmax(dev, np.fmax(np.abs(p95 - rm), np.abs(p05 - rm)))
-    return good & (dev > cfg.wander_rel * ref_amp)
+    amp_good = bins["amp"].to_numpy()[good]
+    ref_amp = float(np.nanpercentile(amp_good, 50))
+    s_good = pd.Series(np.where(good, base, np.nan))
+    k_short = max(3, int(cfg.wander_ref_s / cfg.drift_bin_s) | 1)
+    k_long = max(k_short, int(max(120.0, 4.0 * cfg.wander_ref_s) / cfg.drift_bin_s) | 1)
+    rm_short = s_good.rolling(k_short, center=True, min_periods=3).median().to_numpy()
+    rm_long = s_good.rolling(k_long, center=True, min_periods=3).median().to_numpy()
+
+    def _dev(rm_arr):
+        d = np.abs(base - rm_arr)
+        if "base_p05" in bins and "base_p95" in bins:
+            p05 = bins["base_p05"].to_numpy()
+            p95 = bins["base_p95"].to_numpy()
+            d = np.fmax(d, np.fmax(np.abs(p95 - rm_arr), np.abs(p05 - rm_arr)))
+        return d
+
+    dev = np.fmax(_dev(rm_short), _dev(rm_long))
+    # Only engage long-scale & two-pass anchor when excursions last long enough to move rm_short.
+    prelim = good & (dev > cfg.wander_rel * ref_amp)
+    if prelim.any() and (good & ~prelim).sum() >= 5:
+        s_clean = pd.Series(np.where(good & ~prelim, base, np.nan))
+        rm_clean = s_clean.rolling(k_long, center=True, min_periods=3).median().interpolate(limit_direction="both").to_numpy()
+        dev = np.fmax(dev, _dev(rm_clean))
+
+    valid_dev = dev[good & np.isfinite(dev)]
+    if valid_dev.size >= 6:
+        low_dev = valid_dev[valid_dev <= np.median(valid_dev)]
+        b_med = float(np.median(low_dev))
+        b_mad = max(1.4826 * float(np.median(np.abs(low_dev - b_med))), 1e-6 * max(ref_amp, 1.0))
+        adaptive = (dev > cfg.wander_rel_min * ref_amp) & (dev > b_med + cfg.wander_z * b_mad)
+    else:
+        adaptive = np.zeros(len(bins), bool)
+    return good & ((dev > cfg.wander_rel * ref_amp) | adaptive)
 
 
 def fit_trend(bins: pd.DataFrame, wander: np.ndarray, cfg: Config) -> dict:

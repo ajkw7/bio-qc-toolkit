@@ -11,6 +11,7 @@ import pandas as pd
 CSV_COLS_FIRST = [
     "path",
     "group",
+    "series",
     "channel",
     "well",
     "group_n",
@@ -28,7 +29,7 @@ CSV_COLS_FIRST = [
 
 
 def write_csv(df: pd.DataFrame, path: Path) -> None:
-    out = df.drop(columns=["thumb", "_illum_coef"], errors="ignore")
+    out = df.drop(columns=["thumb", "_illum_coef", "_float_scale"], errors="ignore")
     first = [c for c in CSV_COLS_FIRST if c in out.columns]
     out = out[first + [c for c in out.columns if c not in first]]
     out.round(5).to_csv(path, index=False)
@@ -189,6 +190,7 @@ def write_html(
         well_val = str(r["well"]) if isinstance(r.get("well"), str) else ""
         well = f" &middot; {html.escape(well_val)}" if well_val else ""
         ch_val = f" &middot; ch{int(r['channel'])}" if "channel" in r and pd.notna(r.get("channel")) else ""
+        se_val = f" &middot; series {int(r['series'])}" if "series" in r and pd.notna(r.get("series")) else ""
         name = html.escape(Path(r["path"]).name)
         grp = str(r["group"])
 
@@ -208,7 +210,7 @@ def write_html(
             f'data-well="{html.escape(well_val)}" data-flags="{html.escape(raw_flags)}" '
             f'data-search="{html.escape((name + " " + grp + " " + well_val + " " + raw_flags + " " + driver_str).lower())}">'
             f"<td class='thumb'>{thumb}</td>"
-            f"<td class='name' data-v=\"{name.lower()}\">{name}<div class='sub'>{html.escape(grp)}{ch_val}{well}</div>{err}</td>"
+            f"<td class='name' data-v=\"{name.lower()}\">{name}<div class='sub'>{html.escape(grp)}{se_val}{ch_val}{well}</div>{err}</td>"
             f"{_cell(r['overall_score'])}{_cell(r['blur_score'])}{_cell(r['illumination_score'])}"
             f"{_cell(r['staining_score'], extra=stain_extra, title=stain_title)}"
             f'<td data-v="{html.escape(raw_flags)}">{flags_html}</td></tr>'

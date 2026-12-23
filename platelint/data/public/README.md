@@ -1,4 +1,4 @@
-# Public Example Data
+# Public example data
 
 Unmodified example plates from GPL-3 R packages (original GPL-3 license applies):
 

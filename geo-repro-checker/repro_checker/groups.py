@@ -82,9 +82,11 @@ def assign_groups(meta: pd.DataFrame, spec: MethodsSpec, log: AmbiguityLog) -> p
         if text.startswith("regex:"):
             pat = text[6:]
             try:
-                mask = raw.str.contains(pat, case=False, regex=True, na=False)
+                rx = re.compile(pat, re.I)
             except re.error as exc:
                 raise ReproError(f"Invalid {which} regex {pat!r} in field '{col}': {exc}") from exc
+            # Python's engine, not the one behind the pandas string dtype: Arrow's lacks lookarounds
+            mask = raw.map(lambda v: bool(rx.search(v))).astype(bool)
             if mask.any():
                 return mask
             raise ReproError(f"No sample matches {which} regex {pat!r} in field '{col}'. Observed values: {sorted(set(raw))[:15]}")
@@ -158,7 +160,8 @@ class Design:
     subject: pd.Series | None  # pairing id per sample when the analysis is paired
 
 
-def _field(meta: pd.DataFrame, name: str) -> str:
+def metadata_field(meta: pd.DataFrame, name: str) -> str:
+    """The metadata column called `name`, ignoring case and spacing."""
     lowered = {c.lower(): c for c in meta.columns}
     col = lowered.get(_norm(name))
     if col is None:
@@ -201,7 +204,7 @@ def build_design(meta, labels: pd.Series, covariates, paired_by, log: AmbiguityL
     # covariates with missing values: drop those samples
     cov_cols = {}
     for name in covariates:
-        col = _field(meta, name)
+        col = metadata_field(meta, name)
         raw = meta.loc[labels.index, col]
         missing = raw.isna() | raw.astype(str).str.strip().str.lower().isin(_MISSING)
         if missing.any():
@@ -218,7 +221,7 @@ def build_design(meta, labels: pd.Series, covariates, paired_by, log: AmbiguityL
 
     subject = None
     if pair_on is not None:
-        col = _field(meta, pair_on)
+        col = metadata_field(meta, pair_on)
         subj = meta.loc[labels.index, col].fillna("").astype(str)
         tab = pd.crosstab(subj, labels).reindex(columns=["case", "control"], fill_value=0)
         good = set(tab.index[(tab["case"] > 0) & (tab["control"] > 0) & (tab.index != "")])

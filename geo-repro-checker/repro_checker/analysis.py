@@ -8,10 +8,11 @@ import numpy as np
 import pandas as pd
 
 from .ambiguity import AmbiguityLog, NullLog
+from .batch import combat_adjust, estimate_sv
 from .errors import ReproError
 from .geo_loader import GeoDataset
-from .groups import Design, build_design
-from .stats import collapse_probes, differential_expression, median_normalize, quantile_normalize
+from .groups import Design, build_design, metadata_field
+from .stats import adjust_pvalues, collapse_probes, differential_expression, median_normalize, quantile_normalize
 
 PRE_KEYS = [
     "preprocessing.log_transform",
@@ -22,6 +23,9 @@ PRE_KEYS = [
     "preprocessing.max_missing",
     "preprocessing.count_mode",
     "preprocessing.gene_column",
+    "preprocessing.batch_correction",
+    "preprocessing.batch_field",
+    "preprocessing.n_sv",
 ]
 
 
@@ -31,6 +35,45 @@ class Prepared:
     is_case: np.ndarray
     steps: list = field(default_factory=list)
     pre_norm: pd.DataFrame | None = None  # probe level, log scale, before normalisation
+    surrogates: pd.DataFrame | None = None  # samples x surrogate variables (batch_correction: sva)
+
+    def model_covariates(self, design: Design) -> pd.DataFrame | None:
+        """Everything the test adjusts for: the design's covariates plus any surrogate variables."""
+        blocks = [b.loc[self.matrix.columns] for b in (design.covariates, self.surrogates) if b is not None and b.shape[1]]
+        return pd.concat(blocks, axis=1) if blocks else None
+
+
+def _combat(X: pd.DataFrame, dataset: GeoDataset, labels: pd.Series, cfg: dict, covariates, log: AmbiguityLog) -> tuple[pd.DataFrame, str]:
+    name = cfg["preprocessing.batch_field"]
+    if not name:
+        raise ReproError("preprocessing.batch_correction: combat needs preprocessing.batch_field (the metadata field that names the batch).")
+    batch = dataset.meta.loc[X.columns, metadata_field(dataset.meta, name)].fillna("").astype(str).str.strip()
+    if (batch == "").any():
+        raise ReproError(f"preprocessing.batch_field {name!r} is empty for samples {list(batch.index[batch == ''])[:6]}.")
+    sizes = batch.value_counts()
+    if len(sizes) < 2:
+        raise ReproError(f"preprocessing.batch_field {name!r} has a single value in the analysed samples; there is no batch to correct.")
+    if X.isna().any().any():
+        raise ReproError("ComBat requires complete rows (set preprocessing.max_missing: 0).")
+    mod = (labels.loc[X.columns] == "case").to_numpy(float)[:, None]
+    if covariates is not None and covariates.shape[1]:
+        mod = np.column_stack([mod, covariates.loc[X.columns].to_numpy(float)])
+    full = np.column_stack([pd.get_dummies(batch).to_numpy(float), mod])
+    if np.linalg.matrix_rank(full) < full.shape[1]:
+        raise ReproError(f"Batch ({name!r}) is confounded with the case/control label or a covariate; ComBat cannot separate them.")
+    log.add(
+        "preprocess",
+        f"ComBat removed the batch effect of '{name}' ({dict(sizes)}) before testing.",
+        "The test does not know that batch means were estimated, so p-values are somewhat too small, more so in unbalanced designs. "
+        "Modelling the field in statistics.covariates avoids this.",
+        "medium",
+        "preprocessing.batch_correction",
+        "tool_limit",
+        ["statistics.covariates"],
+    )
+    if (sizes < 2).any():
+        log.add("preprocess", f"Batches with one sample: {list(sizes.index[sizes < 2])}.", "ComBat adjusted batch means only, not variances.", "medium", None, "data")
+    return combat_adjust(X, batch, mod), f"ComBat on '{name}' ({len(sizes)} batches)"
 
 
 def prepare(
@@ -40,6 +83,7 @@ def prepare(
     p2g: pd.Series | None,
     log: AmbiguityLog,
     keep_pre_norm: bool = False,
+    covariates: pd.DataFrame | None = None,
 ) -> Prepared:
     X = dataset.expr[labels.index].astype(float)
     steps = [f"start: {X.shape[0]} probes x {X.shape[1]} samples"]
@@ -140,6 +184,12 @@ def prepare(
         if X.empty:
             raise ReproError("No probes remain after low-expression filtering.")
 
+    # ---- batch
+    correction = cfg.get("preprocessing.batch_correction", "none")
+    if correction == "combat":
+        X, step = _combat(X, dataset, labels, cfg, covariates, log)
+        steps.append(step)
+
     # ---- probe -> gene
     if p2g is not None:
         before = len(X)
@@ -149,7 +199,21 @@ def prepare(
         steps.append("no probe-to-gene map: features are probe IDs")
 
     is_case = (labels.loc[X.columns] == "case").to_numpy()
-    return Prepared(X, is_case, steps, pre_norm)
+    surrogates = None
+    if correction == "sva":
+        if cfg["statistics.test"] == "mannwhitney":
+            raise ReproError("Surrogate variables cannot be used with a rank test (statistics.test: mannwhitney).")
+        surrogates = estimate_sv(X, is_case, None if covariates is None else covariates.loc[X.columns].to_numpy(float), n_sv=cfg["preprocessing.n_sv"])
+        steps.append(f"SVA: {surrogates.shape[1]} surrogate variable(s) added to the model")
+        log.add(
+            "preprocess",
+            f"SVA found {surrogates.shape[1]} surrogate variable(s)" + (" (number estimated by permutation)." if cfg["preprocessing.n_sv"] == "auto" else "."),
+            "Added them to the model as covariates." if surrogates.shape[1] else "Nothing to adjust for.",
+            "medium",
+            "preprocessing.n_sv",
+            "data",
+        )
+    return Prepared(X, is_case, steps, pre_norm, surrogates)
 
 
 def call_significant(de: pd.DataFrame, cfg: dict) -> pd.Series:
@@ -186,12 +250,14 @@ class Analyzer:
 
     def prepared(self, cfg: dict, exclude: frozenset = frozenset()) -> Prepared:
         if exclude:
-            return prepare(self.dataset, self.design(cfg, exclude).labels, cfg, self.p2g, NullLog(), keep_pre_norm=False)
-        key = (tuple(cfg[k] for k in PRE_KEYS), _design_key(cfg))
+            d = self.design(cfg, exclude)
+            return prepare(self.dataset, d.labels, cfg, self.p2g, NullLog(), covariates=d.covariates)
+        key = (tuple(cfg.get(k) for k in PRE_KEYS), _design_key(cfg), cfg.get("preprocessing.batch_correction") == "sva" and cfg["statistics.test"] == "mannwhitney")
         if key in self._pre:
             self._pre.move_to_end(key)
             return self._pre[key]
-        val = prepare(self.dataset, self.design(cfg).labels, cfg, self.p2g, NullLog(), keep_pre_norm=False)
+        d = self.design(cfg)
+        val = prepare(self.dataset, d.labels, cfg, self.p2g, NullLog(), covariates=d.covariates)
         self._pre[key] = val
         if len(self._pre) > self._max_pre:
             self._pre.popitem(last=False)
@@ -200,25 +266,25 @@ class Analyzer:
     def de(self, cfg: dict, exclude: frozenset = frozenset()) -> pd.DataFrame:
         if exclude:
             pre = self.prepared(cfg, exclude)
-            cov = self.design(cfg, exclude).covariates
-            if cov is not None:
-                cov = cov.loc[pre.matrix.columns]
+            cov = pre.model_covariates(self.design(cfg, exclude))
             return differential_expression(
                 pre.matrix, pre.is_case, cfg["statistics.test"], cfg["statistics.multiple_testing"], cov
             )
-        key = (tuple(cfg[k] for k in PRE_KEYS), _design_key(cfg), cfg["statistics.test"], cfg["statistics.multiple_testing"])
+        key = (tuple(cfg.get(k) for k in PRE_KEYS), _design_key(cfg), cfg["statistics.test"], cfg["statistics.multiple_testing"])
         if key in self._de:
             self._de.move_to_end(key)
             return self._de[key]
         pre = self.prepared(cfg)
-        cov = self.design(cfg).covariates
-        if cov is not None:
-            cov = cov.loc[pre.matrix.columns]
-        val = differential_expression(
-            pre.matrix, pre.is_case, cfg["statistics.test"], cfg["statistics.multiple_testing"], cov
-        )
+        cov = pre.model_covariates(self.design(cfg))
+        raw_key = (*key[:3], None)  # the test itself does not depend on the multiple-testing correction
+        if raw_key in self._de:
+            self._de.move_to_end(raw_key)
+        else:
+            self._de[raw_key] = differential_expression(pre.matrix, pre.is_case, cfg["statistics.test"], "none", cov)
+        raw = self._de[raw_key]
+        val = raw.assign(padj=adjust_pvalues(raw["pvalue"].to_numpy(), cfg["statistics.multiple_testing"]))
         self._de[key] = val
-        if len(self._de) > self._max_de:
+        while len(self._de) > self._max_de:
             self._de.popitem(last=False)
         return val
 

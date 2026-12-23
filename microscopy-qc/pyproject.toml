@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
 
 [project]
 name = "microqc"
@@ -8,7 +8,8 @@ version = "0.4.0"
 description = "Open-source image quality control for microscopy: blur, uneven illumination and staining variation within an experiment"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = ["microscopy", "image quality", "QC", "high-content screening", "BBBC"]
 dependencies = [
     "numpy",
@@ -17,17 +18,15 @@ dependencies = [
     "scikit-image>=0.19",
     "opencv-python-headless>=4.5",
     "tifffile",
+    "imagecodecs",  # LZW and other compressed TIFFs, which microscope exports such as BBBC006 use
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest", "ruff"]
 
 [project.scripts]
 microqc = "microqc.cli:main"
 microqc-calibrate = "microqc.calibrate:main"
-
-[tool.setuptools.packages.find]
-where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,13 +1,15 @@
 [build-system]
-requires = ["setuptools>=61"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
 
 [project]
 name = "geo-repro-checker"
 version = "0.2.0"
 description = "Try to recreate a paper's headline figure from a GEO dataset and log every ambiguity."
+readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
     "GEOparse>=2.0.4",
     "six",  # imported by GEOparse 2.0.4 but not declared in its metadata
@@ -22,13 +24,16 @@ dependencies = [
 [project.optional-dependencies]
 notebook = ["jupyter", "nbformat", "nbconvert", "ipykernel"]
 llm = ["anthropic"]
+
+[dependency-groups]
 dev = ["pytest", "ruff"]
 
 [project.scripts]
 repro-check = "repro_checker.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["repro_checker*"]
+[tool.uv.build-backend]
+module-root = ""
+module-name = "repro_checker"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

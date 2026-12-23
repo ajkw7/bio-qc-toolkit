@@ -5,16 +5,28 @@ from __future__ import annotations
 import os
 import re
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import warnings
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-from .io import PathLike, find_images, get_channel_count, load_image, to_float
+from .io import (
+    MicroQCWarning,
+    PathLike,
+    find_images,
+    float_peak,
+    float_scale,
+    get_channel_count,
+    is_float_image,
+    list_series,
+    load_image,
+    to_float,
+)
 from .metrics import analyze_image, make_thumbnail, to_gray
-from .scoring import ScoringConfig, score_table
+from .scoring import ScoringConfig, reference_float_scale, score_table
 
 
 def assign_group(path: Path, group_by: str = "all") -> str:
@@ -101,8 +113,8 @@ def _disambiguate_folders(paths: List[Path]) -> Dict[Path, str]:
     return out
 
 
-def _analyze_task(task: Tuple[Path, str, bool, Optional[int], str, float, Optional[int]]):
-    path, modality, thumbnail, channel, stack, dark_offset, bit_depth = task
+def _analyze_task(task: Tuple[Path, str, bool, Optional[int], str, float, Optional[int], int, Optional[float]]):
+    path, modality, thumbnail, channel, stack, dark_offset, bit_depth, series, scale = task
     return analyze_image(
         path,
         modality=modality,
@@ -111,6 +123,8 @@ def _analyze_task(task: Tuple[Path, str, bool, Optional[int], str, float, Option
         stack=stack,
         dark_offset=dark_offset,
         bit_depth=bit_depth,
+        scale=scale,
+        series=series,
     )
 
 
@@ -148,10 +162,13 @@ def _populate_flagged_thumbnails(
         need_idx.extend(extra)
     for idx in need_idx:
         r = df.loc[idx]
+        scale = r.get("_float_scale")
+        scale = float(scale) if pd.notna(scale) else None
         ch = int(r["channel"]) if "channel" in df.columns and pd.notna(r.get("channel")) else None
+        series = int(r["series"]) if "series" in df.columns and pd.notna(r["series"]) else 0
         try:
             raw = load_image(
-                r["path"], channel=ch, stack=stack, rgb_any_dtype=(modality == "brightfield")
+                r["path"], channel=ch, stack=stack, rgb_any_dtype=(modality == "brightfield"), series=series
             )
             if dark_offset > 0:
                 arr_sub = np.maximum(raw.astype(np.float32) - float(dark_offset), 0.0)
@@ -160,13 +177,44 @@ def _populate_flagged_thumbnails(
                 elif np.issubdtype(raw.dtype, np.integer):
                     img = arr_sub / float(np.iinfo(raw.dtype).max)
                 else:
-                    img = to_float(arr_sub)
+                    img = to_float(arr_sub, scale=scale)
             else:
-                img = to_float(raw, bit_depth=bit_depth)
+                img = to_float(raw, bit_depth=bit_depth, scale=scale)
             gray = to_gray(img, modality)
             df.at[idx, "thumb"] = make_thumbnail(img, gray, modality)
         except Exception:  # noqa: BLE001
             df.at[idx, "thumb"] = None
+
+
+def _series_or_first(path: Path) -> List[int]:
+    try:
+        return list_series(path)
+    except Exception:  # noqa: BLE001 - let analyze_image capture the read error
+        return [0]
+
+
+def _reference_scales(reference: dict, guessed: Dict[str, float]) -> Dict[str, float]:
+    """Replace the guessed float scale of each group by the one its reference statistics were made with."""
+    scales, unknown = {}, []
+    for group, guess in guessed.items():
+        known = reference_float_scale(reference, group)
+        if known is None:
+            unknown.append(group)
+        scales[group] = float(known if known is not None else guess)
+    if unknown:
+        why = (
+            "has no single float scale for them"
+            if "float_scales" in reference
+            else "was saved by an older microqc and does not record the float scale"
+        )
+        warnings.warn(
+            f"float images in group(s) {', '.join(unknown[:5])}{', ...' if len(unknown) > 5 else ''}: the reference "
+            f"{why}, so their scale is guessed from this run and may differ from the reference; save the reference "
+            "again, or pass the same --bit-depth to both runs",
+            MicroQCWarning,
+            stacklevel=3,
+        )
+    return scales
 
 
 def run_qc(
@@ -193,6 +241,9 @@ def run_qc(
     ``channel`` may be an integer index, ``None``, or ``"all"`` (scores every channel
     in multi-channel files as separate groups). ``thumbnails`` may be ``True``/``"all"``,
     ``False``/``"none"``, or ``"flagged"``.
+
+    Every image series of an OME-TIFF gets its own row, numbered in a ``series`` column that is
+    only present if some file has more than one.
     """
     _validate_patterns(group_by, well_regex)
     if isinstance(thumbnails, bool):
@@ -208,25 +259,57 @@ def run_qc(
 
     folder_groups = _disambiguate_folders(paths) if group_by == "folder" else {}
 
+    workers = workers or min(os.cpu_count() or 1, 8)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        path_series = [(p, s) for p, found in zip(paths, ex.map(_series_or_first, paths)) for s in found]
+    multi_series = any(s > 0 for _, s in path_series)
+
     tasks = []
-    meta: List[Tuple[Path, Optional[int]]] = []
-    for p in paths:
+    meta: List[Tuple[Path, Optional[int], int]] = []
+    for p, s in path_series:
         if channel == "all":
             try:
-                n_ch = get_channel_count(p, rgb_any_dtype=(modality == "brightfield"))
+                n_ch = get_channel_count(p, rgb_any_dtype=(modality == "brightfield"), series=s)
             except Exception:  # noqa: BLE001 - let analyze_image capture the read error
                 n_ch = 1
             ch_list = list(range(n_ch)) if n_ch > 1 else [None]
             for ch in ch_list:
-                tasks.append((p, modality, thumb_mode == "all", ch, stack, dark_offset, bit_depth))
-                meta.append((p, ch))
+                tasks.append((p, modality, thumb_mode == "all", ch, stack, dark_offset, bit_depth, s))
+                meta.append((p, ch, s))
         else:
             ch = int(channel) if channel is not None else None
-            tasks.append((p, modality, thumb_mode == "all", ch, stack, dark_offset, bit_depth))
-            meta.append((p, ch))
+            tasks.append((p, modality, thumb_mode == "all", ch, stack, dark_offset, bit_depth, s))
+            meta.append((p, ch, s))
 
-    workers = workers or min(os.cpu_count() or 1, 8)
     total = len(tasks)
+
+    groups = []
+    for p, ch, _ in meta:
+        group = folder_groups[p] if group_by == "folder" else assign_group(p, group_by)
+        if channel == "all" and ch is not None:
+            group = f"ch{ch}" if group == "all" else f"{group}_ch{ch}"
+        groups.append(group)
+
+    # Float images carry no full-scale value, so it is guessed once per group from the brightest pixel,
+    # unless the reference they are compared with says which one it used.
+    scales: List[Optional[float]] = [None] * total
+    if bit_depth is None:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            peaks = list(ex.map(lambda m: float_peak(m[0], m[1], stack, modality == "brightfield", m[2]), meta))
+        group_peak: Dict[str, float] = {}
+        for group, peak in zip(groups, peaks):
+            if peak is not None:
+                group_peak[group] = max(peak, group_peak.get(group, peak))
+        group_scale = {g: float_scale(pk) for g, pk in group_peak.items()}
+        if reference is not None and group_scale:
+            group_scale = _reference_scales(reference, group_scale)
+        scales = [None if pk is None else group_scale[g] for g, pk in zip(groups, peaks)]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            is_float = list(ex.map(lambda m: is_float_image(m[0], m[2]), meta))
+        scales = [float((1 << bit_depth) - 1) if f else None for f in is_float]
+    tasks = [(*t, s) for t, s in zip(tasks, scales)]
+
     if workers > 1 and total > 8:
         results: List[Optional[tuple]] = [None] * total
         with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -250,16 +333,14 @@ def run_qc(
             print(file=sys.stderr)
 
     rows = []
-    for res, (p, ch) in zip(results, meta):
+    for res, (p, ch, s), group, scale in zip(results, meta, groups, scales):
         row, thumb = res  # type: ignore[misc]
-        base_group = folder_groups[p] if group_by == "folder" else assign_group(p, group_by)
-        if channel == "all" and ch is not None:
-            row["group"] = f"ch{ch}" if base_group == "all" else f"{base_group}_ch{ch}"
+        row["group"] = group
+        if multi_series:
+            row["series"] = s
+        if ch is not None:
             row["channel"] = ch
-        else:
-            row["group"] = base_group
-            if ch is not None:
-                row["channel"] = ch
+        row["_float_scale"] = float("nan") if scale is None else scale
         row["well"] = parse_well(p.name, well_regex)
         row["thumb"] = thumb
         rows.append(row)

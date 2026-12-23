@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
+from .stability import MIN_JACCARD_OK
 from .util import md_table
 
 VERDICT_TEXT = {
@@ -47,6 +48,10 @@ def _design_line(res) -> str:
     bits = []
     if res.design.subject is not None:
         bits.append(f"paired by `{res.cfg['statistics.paired_by']}` ({res.design.subject.nunique()} subjects)")
+    if res.cfg["preprocessing.batch_correction"] == "combat":
+        bits.append(f"ComBat on `{res.cfg['preprocessing.batch_field']}`")
+    elif res.prep.surrogates is not None:
+        bits.append(f"{res.prep.surrogates.shape[1]} surrogate variable(s)")
     if res.cfg["statistics.covariates"]:
         bits.append("adjusted for " + ", ".join(f"`{c}`" for c in res.cfg["statistics.covariates"]))
     return "Model: " + (", ".join(bits) if bits else "unpaired two-group comparison") + f"; test `{res.cfg['statistics.test']}`.\n"
@@ -101,6 +106,11 @@ def to_markdown(res, include_images: bool = True) -> str:
         + (f"; **{n_cons} changed the result materially** when varied (>{10}% change in significant genes or <0.8 overlap)." if res.oat is not None and len(res.oat) else ".")
         + " Ranked: measured-consequential first, then by a-priori severity.\n"
     )
+    if n_cons and len(res.oat) and res.stability and res.stability["median_jaccard"] < MIN_JACCARD_OK:
+        out.append(
+            f"**Read these flags with care:** the hit list already changes this much when one {res.stability['unit']} is left out "
+            f"(median overlap {res.stability['median_jaccard']:.2f}), so a flag does not show that the choice itself matters.\n"
+        )
     out.append(res.log.to_markdown())
 
     if len(res.oat):

@@ -448,6 +448,8 @@ struct Atom {
     chain: String,
     seq: i64,
     icode: String,
+    alt: char,
+    serial: Option<u32>,
     el: String,
     p: [f64; 3],
     b: f64,
@@ -570,11 +572,188 @@ fn cif_loop_rows(
     j
 }
 
+fn push_mmcif_atom<'a>(
+    get: impl Fn(&[&str]) -> &'a str,
+    models: &mut BTreeSet<String>,
+    first_model: &mut Option<String>,
+    atoms: &mut Vec<Atom>,
+) {
+    let mod_num = get(&["_atom_site.pdbx_PDB_model_num"]);
+    let mod_str = if mod_num == "." || mod_num == "?" {
+        "1"
+    } else {
+        mod_num
+    };
+    models.insert(mod_str.to_string());
+    if first_model.is_none() {
+        *first_model = Some(mod_str.to_string());
+    }
+    if first_model.as_deref() != Some(mod_str) {
+        return;
+    }
+    let alt_raw = get(&["_atom_site.label_alt_id"]);
+    let alt = if alt_raw == "." || alt_raw == "?" || alt_raw.is_empty() {
+        ' '
+    } else {
+        alt_raw.chars().next().unwrap_or(' ')
+    };
+    let res = get(&["_atom_site.label_comp_id", "_atom_site.auth_comp_id"]);
+    if is_water(res) {
+        return;
+    }
+    let (Some(x), Some(y), Some(z)) = (
+        get(&["_atom_site.Cartn_x"])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite()),
+        get(&["_atom_site.Cartn_y"])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite()),
+        get(&["_atom_site.Cartn_z"])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite()),
+    ) else {
+        return;
+    };
+    let name = get(&["_atom_site.label_atom_id", "_atom_site.auth_atom_id"]).to_string();
+    let el_raw = get(&["_atom_site.type_symbol"]);
+    let el = if el_raw == "." || el_raw == "?" {
+        name.chars()
+            .find(|c| c.is_alphabetic())
+            .map(|c| c.to_string())
+            .unwrap_or_default()
+    } else {
+        el_raw.to_string()
+    };
+    let ins = get(&["_atom_site.pdbx_PDB_ins_code"]);
+    let icode = if ins == "." || ins == "?" {
+        String::new()
+    } else {
+        ins.to_string()
+    };
+    let chain = get(&["_atom_site.auth_asym_id", "_atom_site.label_asym_id"]).to_string();
+    let seq = get(&["_atom_site.auth_seq_id", "_atom_site.label_seq_id"])
+        .parse()
+        .unwrap_or(0);
+    let b = get(&["_atom_site.B_iso_or_equiv"])
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let is_het = get(&["_atom_site.group_PDB"]) == "HETATM";
+    atoms.push(Atom {
+        name,
+        res: res.to_string(),
+        chain,
+        seq,
+        icode,
+        alt,
+        serial: None,
+        el: el.to_uppercase(),
+        p: [x, y, z],
+        b,
+        is_het,
+        parent: None,
+    });
+}
+
+fn skip_cif_loop(lines: &[&str], start: usize) -> usize {
+    let mut j = start;
+    while j < lines.len() && lines[j].trim_start().starts_with('_') {
+        j += 1;
+    }
+    let mut in_text = false;
+    while j < lines.len() {
+        let line = lines[j];
+        if in_text {
+            if line.starts_with(';') {
+                in_text = false;
+            }
+        } else if line.starts_with(';') {
+            in_text = true;
+        } else if cif_ends_loop(line) {
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// The tag-value pairs of a CIF category (such as `_atom_site.`) written without a `loop_`.
+fn cif_single_row(lines: &[&str], category: &str) -> HashMap<String, String> {
+    let mut pairs: HashMap<String, String> = HashMap::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        if t.eq_ignore_ascii_case("loop_") {
+            i = skip_cif_loop(lines, i + 1);
+            continue;
+        }
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("data_"))
+            || t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("save_"))
+            || t.eq_ignore_ascii_case("stop_")
+            || t.eq_ignore_ascii_case("global_")
+        {
+            i += 1;
+            continue;
+        }
+        if !t.starts_with(category) {
+            i += 1;
+            continue;
+        }
+        let tokens = cif_tokens(lines[i]);
+        if tokens.len() >= 2 {
+            pairs.insert(tokens[0].clone(), tokens[1].clone());
+            i += 1;
+        } else if tokens.len() == 1 {
+            let key = tokens[0].clone();
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i].trim_start();
+                if !next.is_empty() && !next.starts_with('#') {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= lines.len() {
+                break;
+            }
+            if let Some(rest) = lines[i].strip_prefix(';') {
+                let mut buf = format!("{rest}\n");
+                i += 1;
+                while i < lines.len() {
+                    if lines[i].starts_with(';') {
+                        i += 1;
+                        break;
+                    }
+                    buf.push_str(lines[i]);
+                    buf.push('\n');
+                    i += 1;
+                }
+                pairs.insert(key, buf.trim_end_matches('\n').to_string());
+            } else {
+                if let Some(val) = cif_tokens(lines[i]).into_iter().next() {
+                    pairs.insert(key, val);
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    pairs
+}
+
 fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
     let mut atoms = vec![];
     let mut models: BTreeSet<String> = BTreeSet::new();
     let mut first_model: Option<String> = None;
     let lines: Vec<&str> = text.lines().collect();
+    let mut found_atom_loop = false;
     let mut i = 0;
     while i < lines.len() {
         if lines[i].trim().eq_ignore_ascii_case("loop_") {
@@ -585,93 +764,36 @@ fn parse_mmcif_atoms(text: &str) -> (Vec<Atom>, usize) {
                 j += 1;
             }
             if cols.iter().any(|c| c.starts_with("_atom_site.")) {
-                let col =
-                    |names: &[&str]| names.iter().find_map(|n| cols.iter().position(|c| c == n));
-                let i_grp = col(&["_atom_site.group_PDB"]);
-                let i_atom = col(&["_atom_site.label_atom_id", "_atom_site.auth_atom_id"]);
-                let i_comp = col(&["_atom_site.label_comp_id", "_atom_site.auth_comp_id"]);
-                let i_chain = col(&["_atom_site.auth_asym_id", "_atom_site.label_asym_id"]);
-                let i_seq = col(&["_atom_site.auth_seq_id", "_atom_site.label_seq_id"]);
-                let i_ins = col(&["_atom_site.pdbx_PDB_ins_code"]);
-                let i_alt = col(&["_atom_site.label_alt_id"]);
-                let i_el = col(&["_atom_site.type_symbol"]);
-                let i_x = col(&["_atom_site.Cartn_x"]);
-                let i_y = col(&["_atom_site.Cartn_y"]);
-                let i_z = col(&["_atom_site.Cartn_z"]);
-                let i_b = col(&["_atom_site.B_iso_or_equiv"]);
-                let i_mod = col(&["_atom_site.pdbx_PDB_model_num"]);
+                found_atom_loop = true;
                 cif_loop_rows(&lines, j, cols.len(), |tok| {
-                    let get = |idx: Option<usize>| {
-                        idx.and_then(|k| tok.get(k))
+                    let get = |names: &[&str]| {
+                        names
+                            .iter()
+                            .find_map(|n| cols.iter().position(|c| c == n))
+                            .and_then(|k| tok.get(k))
                             .map(|s| s.as_str())
                             .unwrap_or(".")
                     };
-                    let mod_num = get(i_mod);
-                    let mod_str = if mod_num == "." || mod_num == "?" {
-                        "1"
-                    } else {
-                        mod_num
-                    };
-                    models.insert(mod_str.to_string());
-                    if first_model.is_none() {
-                        first_model = Some(mod_str.to_string());
-                    }
-                    if first_model.as_deref() != Some(mod_str) {
-                        return;
-                    }
-                    let alt = get(i_alt);
-                    if alt != "." && alt != "?" && alt != "A" {
-                        return;
-                    }
-                    let res = get(i_comp);
-                    if is_water(res) {
-                        return;
-                    }
-                    let (Some(x), Some(y), Some(z)) = (
-                        get(i_x).parse::<f64>().ok().filter(|v| v.is_finite()),
-                        get(i_y).parse::<f64>().ok().filter(|v| v.is_finite()),
-                        get(i_z).parse::<f64>().ok().filter(|v| v.is_finite()),
-                    ) else {
-                        return;
-                    };
-                    let name = get(i_atom).to_string();
-                    let el_raw = get(i_el);
-                    let el = if el_raw == "." || el_raw == "?" {
-                        name.chars()
-                            .find(|c| c.is_alphabetic())
-                            .map(|c| c.to_string())
-                            .unwrap_or_default()
-                    } else {
-                        el_raw.to_string()
-                    };
-                    let ins = get(i_ins);
-                    let icode = if ins == "." || ins == "?" {
-                        String::new()
-                    } else {
-                        ins.to_string()
-                    };
-                    atoms.push(Atom {
-                        name,
-                        res: res.to_string(),
-                        chain: get(i_chain).to_string(),
-                        seq: get(i_seq).parse().unwrap_or(0),
-                        icode,
-                        el: el.to_uppercase(),
-                        p: [x, y, z],
-                        b: get(i_b)
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|v| v.is_finite())
-                            .unwrap_or(0.0),
-                        is_het: get(i_grp) == "HETATM",
-                        parent: None,
-                    });
+                    push_mmcif_atom(get, &mut models, &mut first_model, &mut atoms);
                 });
                 break;
             }
             i = j;
         } else {
             i += 1;
+        }
+    }
+    if !found_atom_loop {
+        let pairs = cif_single_row(&lines, "_atom_site.");
+        if !pairs.is_empty() {
+            let get = |names: &[&str]| {
+                names
+                    .iter()
+                    .find_map(|n| pairs.get(*n))
+                    .map(|s| s.as_str())
+                    .unwrap_or(".")
+            };
+            push_mmcif_atom(get, &mut models, &mut first_model, &mut atoms);
         }
     }
     (atoms, models.len().max(1))
@@ -698,10 +820,8 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
         if (!is_atom && !is_het) || l.len() < 54 {
             continue;
         }
-        let alt = l.get(16..17).unwrap_or(" ");
-        if alt != " " && alt != "A" {
-            continue;
-        }
+        let alt = l.get(16..17).and_then(|s| s.chars().next()).unwrap_or(' ');
+        let serial = l.get(6..11).and_then(|s| s.trim().parse::<u32>().ok());
         let (Some(res_s), Some(name_s), Some(chain_s), Some(seq_s)) =
             (l.get(17..20), l.get(12..16), l.get(21..22), l.get(22..26))
         else {
@@ -737,6 +857,8 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
             chain: chain_s.to_string(),
             seq: seq_s.trim().parse().unwrap_or(0),
             icode,
+            alt,
+            serial,
             el: el.to_uppercase(),
             p: [x, y, z],
             b: l.get(60..66)
@@ -750,15 +872,396 @@ fn parse_pdb_atoms(text: &str) -> (Vec<Atom>, usize) {
     (atoms, nmodels.max(1))
 }
 
-fn vdw(el: &str) -> f64 {
+/// Covalent radii (Angstroms) for explicit bond-graph construction.
+fn covalent_radius(el: &str) -> f64 {
     match el {
-        "H" | "D" => 1.1,
-        "C" => 1.7,
-        "N" => 1.55,
-        "O" => 1.52,
-        "S" | "P" => 1.8,
-        _ => 1.7,
+        "H" | "D" => 0.32,
+        "C" => 0.77,
+        "N" => 0.71,
+        "O" => 0.66,
+        "S" => 1.04,
+        "P" => 1.10,
+        "SE" => 1.17,
+        "F" => 0.64,
+        "CL" => 0.99,
+        "BR" => 1.14,
+        "I" => 1.33,
+        _ => 0.77,
     }
+}
+
+/// Richardson / Probe explicit-H van der Waals radii (Angstroms).
+fn probe_vdw(atom: &Atom, atoms: &[Atom], bonds: &[Vec<usize>]) -> f64 {
+    match atom.el.as_str() {
+        "H" | "D" => {
+            if let Some(pi) = atom.parent {
+                let pel = atoms[pi].el.as_str();
+                let aromatic_c = pel == "C"
+                    && matches!(
+                        atom.res.as_str(),
+                        "PHE" | "TYR" | "TRP" | "HIS" | "DA" | "DG" | "DC" | "DT" | "A" | "G" | "C" | "U"
+                    )
+                    && bonds[pi].len() <= 3;
+                if matches!(pel, "N" | "O" | "S") || aromatic_c {
+                    1.00
+                } else {
+                    1.17
+                }
+            } else {
+                1.17
+            }
+        }
+        "C" => {
+            let carbonyl = atom.name == "C"
+                || (atom.res == "ASP" && atom.name == "CG")
+                || (atom.res == "ASN" && atom.name == "CG")
+                || (atom.res == "GLU" && atom.name == "CD")
+                || (atom.res == "GLN" && atom.name == "CD")
+                || (atom.res == "ARG" && atom.name == "CZ");
+            let aromatic = matches!(atom.res.as_str(), "PHE" | "TYR" | "TRP" | "HIS");
+            if carbonyl || aromatic {
+                1.65
+            } else {
+                1.75
+            }
+        }
+        "N" => 1.55,
+        "O" => 1.40,
+        "S" | "P" => 1.80,
+        "SE" => 1.90,
+        "F" => 1.30,
+        "CL" => 1.77,
+        "BR" => 1.95,
+        "I" => 2.10,
+        "MG" => 1.73,
+        "ZN" => 1.39,
+        "CA" => 1.94,
+        "FE" => 1.47,
+        "MN" => 1.40,
+        "NA" => 2.27,
+        "K" => 2.75,
+        _ => 1.70,
+    }
+}
+
+fn altloc_compatible(a: &Atom, b: &Atom) -> bool {
+    a.alt == ' ' || b.alt == ' ' || a.alt == b.alt
+}
+
+fn parse_conect_pairs(text: &str, atoms: &[Atom]) -> Vec<(usize, usize)> {
+    let mut by_serial: HashMap<u32, usize> = HashMap::new();
+    for (i, a) in atoms.iter().enumerate() {
+        if let Some(s) = a.serial {
+            by_serial.insert(s, i);
+        }
+    }
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with("CONECT") || line.len() < 16 {
+            continue;
+        }
+        let Some(src_s) = line.get(6..11).and_then(|s| s.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(&src) = by_serial.get(&src_s) else {
+            continue;
+        };
+        for start in (11..line.len()).step_by(5) {
+            let end = (start + 5).min(line.len());
+            if let Some(dst_s) = line.get(start..end).and_then(|s| s.trim().parse::<u32>().ok())
+                && let Some(&dst) = by_serial.get(&dst_s)
+                && dst != src
+            {
+                pairs.push((src, dst));
+            }
+        }
+    }
+    pairs
+}
+
+/// Covalent and metal links from mmCIF `_struct_conn`, the counterpart of `CONECT`. Hydrogen
+/// bonds, salt bridges and links to a symmetry copy of the partner are left out.
+fn parse_struct_conn_pairs(text: &str, atoms: &[Atom]) -> Vec<(usize, usize)> {
+    let mut by_name: HashMap<(&str, i64, &str, &str), Vec<usize>> = HashMap::new();
+    for (i, a) in atoms.iter().enumerate() {
+        let key = (a.chain.as_str(), a.seq, a.icode.as_str(), a.name.as_str());
+        by_name.entry(key).or_default().push(i);
+    }
+    let mut pairs = Vec::new();
+    let mut add_row = |row: &HashMap<String, String>| {
+        let get = |tag: String| {
+            let v = row.get(&format!("_struct_conn.{tag}")).map(String::as_str);
+            v.filter(|v| !matches!(*v, "." | "?" | ""))
+        };
+        let kind = get("conn_type_id".into()).unwrap_or("").to_ascii_lowercase();
+        let bonded = kind.starts_with("covale") || matches!(&*kind, "disulf" | "metalc" | "modres");
+        if !bonded || get("ptnr1_symmetry".into()) != get("ptnr2_symmetry".into()) {
+            return;
+        }
+        let find = |n: u8| -> Vec<usize> {
+            let id = |what: &str| {
+                get(format!("ptnr{n}_auth_{what}")).or_else(|| get(format!("ptnr{n}_label_{what}")))
+            };
+            let (Some(chain), Some(seq), Some(name)) = (
+                id("asym_id"),
+                id("seq_id").and_then(|s| s.parse().ok()),
+                get(format!("ptnr{n}_label_atom_id")),
+            ) else {
+                return vec![];
+            };
+            let icode = get(format!("pdbx_ptnr{n}_PDB_ins_code")).unwrap_or("");
+            let alt = get(format!("pdbx_ptnr{n}_label_alt_id")).and_then(|a| a.chars().next());
+            let found = by_name.get(&(chain, seq, icode, name)).into_iter().flatten();
+            found.copied().filter(|&i| alt.is_none_or(|alt| atoms[i].alt == alt)).collect()
+        };
+        let second = find(2);
+        for a in find(1) {
+            pairs.extend(second.iter().filter(|&&b| b != a).map(|&b| (a, b)));
+        }
+    };
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        i += 1;
+        if !lines[i - 1].trim().eq_ignore_ascii_case("loop_") {
+            continue;
+        }
+        let mut cols: Vec<String> = vec![];
+        while i < lines.len() && lines[i].trim_start().starts_with('_') {
+            cols.push(lines[i].trim().to_string());
+            i += 1;
+        }
+        if cols.iter().any(|c| c.starts_with("_struct_conn.")) {
+            i = cif_loop_rows(&lines, i, cols.len(), |row| {
+                add_row(&cols.iter().cloned().zip(row.iter().cloned()).collect());
+            });
+        }
+    }
+    add_row(&cif_single_row(&lines, "_struct_conn."));
+    pairs
+}
+
+fn add_bond(bonds: &mut [Vec<usize>], a: usize, b: usize) {
+    if a != b && !bonds[a].contains(&b) {
+        bonds[a].push(b);
+    }
+    if a != b && !bonds[b].contains(&a) {
+        bonds[b].push(a);
+    }
+}
+
+/// Builds an explicit covalent bond graph using spatial-hashed covalent radii
+/// plus PDB `CONECT` or mmCIF `_struct_conn` records. Each hydrogen bonds strictly to its nearest heavy atom.
+fn build_bond_graph(
+    atoms: &mut [Atom],
+    grid: &HashMap<(i64, i64, i64), Vec<usize>>,
+    key: impl Fn(&[f64; 3]) -> (i64, i64, i64),
+    conect_pairs: &[(usize, usize)],
+) -> Vec<Vec<usize>> {
+    let mut bonds: Vec<Vec<usize>> = vec![Vec::new(); atoms.len()];
+
+    for i in 0..atoms.len() {
+        if !atoms[i].is_h() {
+            continue;
+        }
+        let (kx, ky, kz) = key(&atoms[i].p);
+        let mut best: Option<(f64, usize)> = None;
+        for dx in -1..=1 {
+            let Some(nx) = kx.checked_add(dx) else {
+                continue;
+            };
+            for dy in -1..=1 {
+                let Some(ny) = ky.checked_add(dy) else {
+                    continue;
+                };
+                for dz in -1..=1 {
+                    let Some(nz) = kz.checked_add(dz) else {
+                        continue;
+                    };
+                    if let Some(cell_atoms) = grid.get(&(nx, ny, nz)) {
+                        for &j in cell_atoms {
+                            if !atoms[j].is_h() && altloc_compatible(&atoms[i], &atoms[j]) {
+                                let d = dist(&atoms[i], &atoms[j]);
+                                if d <= 1.25 && best.is_none_or(|b| d < b.0) {
+                                    best = Some((d, j));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, p)) = best {
+            atoms[i].parent = Some(p);
+            add_bond(&mut bonds, i, p);
+        }
+    }
+
+    for i in 0..atoms.len() {
+        if atoms[i].is_h() {
+            continue;
+        }
+        let (kx, ky, kz) = key(&atoms[i].p);
+        let r_i = covalent_radius(&atoms[i].el);
+        for dx in -1..=1 {
+            let Some(nx) = kx.checked_add(dx) else {
+                continue;
+            };
+            for dy in -1..=1 {
+                let Some(ny) = ky.checked_add(dy) else {
+                    continue;
+                };
+                for dz in -1..=1 {
+                    let Some(nz) = kz.checked_add(dz) else {
+                        continue;
+                    };
+                    if let Some(cell_atoms) = grid.get(&(nx, ny, nz)) {
+                        for &j in cell_atoms {
+                            if j <= i || atoms[j].is_h() || !altloc_compatible(&atoms[i], &atoms[j]) {
+                                continue;
+                            }
+                            let a = &atoms[i];
+                            let b = &atoms[j];
+                            let same_res = a.chain == b.chain && a.seq == b.seq && a.icode == b.icode;
+                            let d = dist(a, b);
+                            let bond = if same_res {
+                                // Intra-residue covalent bond (e.g. backbone, sidechain, ligand).
+                                d <= r_i + covalent_radius(&b.el) + 0.40
+                            } else if a.el == "S" && b.el == "S" && d < 2.3 {
+                                // Disulfide bridge.
+                                true
+                            } else if !a.is_het
+                                && !b.is_het
+                                && a.chain == b.chain
+                                && a.icode.is_empty()
+                                && b.icode.is_empty()
+                                && a.seq.abs_diff(b.seq) == 1
+                                && d <= r_i + covalent_radius(&b.el) + 0.40
+                            {
+                                // Biopolymer inter-residue link: peptide C-N or phosphodiester O3'-P.
+                                matches!(
+                                    (a.name.as_str(), b.name.as_str()),
+                                    ("C", "N") | ("N", "C") | ("O3'", "P") | ("P", "O3'")
+                                )
+                            } else {
+                                false
+                            };
+                            if bond {
+                                add_bond(&mut bonds, i, j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for &(a, b) in conect_pairs {
+        if a < atoms.len() && b < atoms.len() && altloc_compatible(&atoms[a], &atoms[b]) {
+            add_bond(&mut bonds, a, b);
+        }
+    }
+    bonds
+}
+
+/// Bounded 3-hop iterative BFS returning all atoms within 1-2, 1-3, or 1-4
+/// covalent bond distance of `start`.
+fn within_3_bonds(start: usize, target: usize, bonds: &[Vec<usize>]) -> bool {
+    let mut frontier: Vec<(usize, u8)> = Vec::with_capacity(16);
+    let mut visited: Vec<usize> = Vec::with_capacity(16);
+    frontier.push((start, 0));
+    visited.push(start);
+    let mut head = 0usize;
+    while head < frontier.len() {
+        let (u, depth) = frontier[head];
+        head += 1;
+        if depth >= 3 {
+            continue;
+        }
+        for &v in &bonds[u] {
+            if v == target {
+                return true;
+            }
+            if !visited.contains(&v) && visited.len() < 128 {
+                visited.push(v);
+                frontier.push((v, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn is_donor_h(idx: usize, atoms: &[Atom]) -> bool {
+    let a = &atoms[idx];
+    a.is_h()
+        && a.parent
+            .is_some_and(|p| matches!(atoms[p].el.as_str(), "N" | "O" | "S"))
+}
+
+fn has_attached_donor_h(idx: usize, atoms: &[Atom], bonds: &[Vec<usize>]) -> bool {
+    matches!(atoms[idx].el.as_str(), "N" | "O" | "S")
+        && bonds[idx].iter().any(|&nb| atoms[nb].is_h())
+}
+
+fn is_acceptor(idx: usize, atoms: &[Atom], bonds: &[Vec<usize>]) -> bool {
+    let a = &atoms[idx];
+    match a.el.as_str() {
+        "O" | "S" => true,
+        "N" => {
+            // Protonated quaternary/amide nitrogens (LYS NZ, ARG NE/NH1/NH2,
+            // TRP NE1, or >=3-bonded N with H) are donors, not acceptors.
+            if matches!(
+                (a.res.as_str(), a.name.as_str()),
+                ("LYS", "NZ") | ("ARG", "NE" | "NH1" | "NH2") | ("TRP", "NE1")
+            ) {
+                return false;
+            }
+            bonds[idx].len() < 3 && !bonds[idx].iter().any(|&nb| atoms[nb].is_h())
+                || (matches!(a.res.as_str(), "HIS")
+                    && matches!(a.name.as_str(), "ND1" | "NE2")
+                    && !bonds[idx].iter().any(|&nb| atoms[nb].is_h()))
+        }
+        _ => false,
+    }
+}
+
+/// Angle D-H...A in degrees. Returns `None` for degenerate zero-length vectors.
+fn dh_a_angle_deg(d_pos: [f64; 3], h_pos: [f64; 3], a_pos: [f64; 3]) -> Option<f64> {
+    let v1 = [d_pos[0] - h_pos[0], d_pos[1] - h_pos[1], d_pos[2] - h_pos[2]];
+    let v2 = [a_pos[0] - h_pos[0], a_pos[1] - h_pos[1], a_pos[2] - h_pos[2]];
+    let n1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
+    let n2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
+    if n1 < 1e-9 || n2 < 1e-9 {
+        return None;
+    }
+    let cos_t = ((v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2)).clamp(-1.0, 1.0);
+    Some(cos_t.acos().to_degrees())
+}
+
+fn is_valid_hbond(i: usize, j: usize, atoms: &[Atom], bonds: &[Vec<usize>]) -> bool {
+    let (a, b) = (&atoms[i], &atoms[j]);
+    if a.is_h() && !b.is_h() {
+        if is_donor_h(i, atoms) && is_acceptor(j, atoms, bonds)
+            && let Some(pi) = a.parent
+            && let Some(ang) = dh_a_angle_deg(atoms[pi].p, a.p, b.p)
+        {
+            return ang >= 90.0;
+        }
+        return false;
+    }
+    if b.is_h() && !a.is_h() {
+        if is_donor_h(j, atoms) && is_acceptor(i, atoms, bonds)
+            && let Some(pi) = b.parent
+            && let Some(ang) = dh_a_angle_deg(atoms[pi].p, b.p, a.p)
+        {
+            return ang >= 90.0;
+        }
+        return false;
+    }
+    // Heavy-atom donor...acceptor (never O...O or donor...donor).
+    (has_attached_donor_h(i, atoms, bonds) && is_acceptor(j, atoms, bonds))
+        || (has_attached_donor_h(j, atoms, bonds) && is_acceptor(i, atoms, bonds))
 }
 
 fn dist(a: &Atom, b: &Atom) -> f64 {
@@ -826,113 +1329,48 @@ pub fn screen_coords(text: &str) -> CoordScreen {
             }
             out
         };
-    // hydrogen parents: nearest heavy atom within 1.3 A
-    for i in 0..atoms.len() {
-        if atoms[i].is_h() {
-            let (kx, ky, kz) = key(&atoms[i].p);
-            let mut best: Option<(f64, usize)> = None;
-            for dx in -1..=1 {
-                let Some(nx) = kx.checked_add(dx) else {
-                    continue;
-                };
-                for dy in -1..=1 {
-                    let Some(ny) = ky.checked_add(dy) else {
-                        continue;
-                    };
-                    for dz in -1..=1 {
-                        let Some(nz) = kz.checked_add(dz) else {
-                            continue;
-                        };
-                        if let Some(c) = grid.get(&(nx, ny, nz)) {
-                            for &j in c {
-                                if !atoms[j].is_h() {
-                                    let d = dist(&atoms[i], &atoms[j]);
-                                    if d < 1.3 && best.map(|b| d < b.0).unwrap_or(true) {
-                                        best = Some((d, j));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            atoms[i].parent = best.map(|b| b.1);
-        }
-    }
-    let is_bb = |a: &Atom, atoms: &Vec<Atom>| -> bool {
-        let nm = if a.is_h() {
-            a.parent.map(|p| atoms[p].name.clone()).unwrap_or_default()
-        } else {
-            a.name.clone()
-        };
-        ["N", "CA", "C", "O", "OXT"].contains(&nm.as_str())
+    let conect = if is_cif {
+        parse_struct_conn_pairs(text, &atoms)
+    } else {
+        parse_conect_pairs(text, &atoms)
     };
-    let polar = |a: &Atom| a.el == "N" || a.el == "O";
+    let bonds = build_bond_graph(&mut atoms, &grid, key, &conect);
+    let radii: Vec<f64> = atoms.iter().map(|a| probe_vdw(a, &atoms, &bonds)).collect();
+
     let mut clashes: Vec<Clash> = vec![];
     for i in 0..atoms.len() {
         for j in neighbours(i, &grid, &atoms) {
             let (a, b) = (&atoms[i], &atoms[j]);
-            if a.chain == b.chain && a.seq == b.seq && a.icode == b.icode {
-                continue; // same residue
+            if !altloc_compatible(a, b) {
+                continue;
             }
-            if !a.is_het
-                && !b.is_het
-                && a.chain == b.chain
-                && a.icode.is_empty()
-                && b.icode.is_empty()
-                && a.seq.abs_diff(b.seq) == 1
-                && is_bb(a, &atoms)
-                && is_bb(b, &atoms)
-            {
-                continue; // peptide-bond neighbours
+            if within_3_bonds(i, j, &bonds) {
+                continue; // 1-2, 1-3, and 1-4 covalent exclusions
             }
             let d = dist(a, b);
-            if a.el == "S" && b.el == "S" && d < 2.3 {
-                continue; // disulfide
-            }
-            let overlap = vdw(&a.el) + vdw(&b.el) - d;
-            let mut thr = 0.4;
+            let raw_overlap = radii[i] + radii[j] - d;
             if has_h {
-                if a.is_h() || b.is_h() {
-                    let (h, o) = if a.is_h() { (a, b) } else { (b, a) };
-                    let hp = h.parent;
-                    if o.is_h() {
-                        // H-H: skip same/bonded parents (geminal, vicinal)
-                        if let (Some(p1), Some(p2)) = (a.parent, b.parent)
-                            && (p1 == p2 || dist(&atoms[p1], &atoms[p2]) < 1.7)
-                        {
-                            continue;
-                        }
-                    } else if let Some(pi) = hp {
-                        let oi = if a.is_h() { j } else { i };
-                        if oi == pi || dist(&atoms[pi], o) < 1.9 {
-                            continue; // own parent or 1-3 neighbour
-                        }
-                        if polar(&atoms[pi]) && polar(o) {
-                            thr = 0.9; // hydrogen bond
-                        }
-                    }
-                } else if polar(a) && polar(b) {
-                    thr = 0.8; // donor/acceptor heavy-atom pair
+                let adj = if is_valid_hbond(i, j, &atoms, &bonds) {
+                    raw_overlap - 0.60
+                } else {
+                    raw_overlap
+                };
+                if adj >= 0.40 {
+                    clashes.push(Clash {
+                        overlap: adj,
+                        a: a.label(),
+                        b: b.label(),
+                    });
                 }
             } else {
                 // heavy-atom-only fallback: a pair closer than 2.2 A
-                if d >= 2.2 {
-                    continue;
+                if d < 2.2 {
+                    clashes.push(Clash {
+                        overlap: raw_overlap,
+                        a: a.label(),
+                        b: b.label(),
+                    });
                 }
-                clashes.push(Clash {
-                    overlap,
-                    a: a.label(),
-                    b: b.label(),
-                });
-                continue;
-            }
-            if overlap >= thr {
-                clashes.push(Clash {
-                    overlap,
-                    a: a.label(),
-                    b: b.label(),
-                });
             }
         }
     }
@@ -1533,6 +1971,33 @@ HETATM C1 LIG A 200 ? . C 1.4 0.0 0.0 20.0 1
     }
 
     #[test]
+    fn mmcif_struct_conn_links_are_not_clashes() {
+        let atoms = "loop_\n_atom_site.group_PDB\n_atom_site.type_symbol\n_atom_site.label_atom_id\n\
+            _atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n\
+            _atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+            _atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n\
+            ATOM N ND2 . ASN A 10 ? 0.0 0.0 0.0 20 1\n\
+            HETATM C C1 . NAG B 1 ? 1.45 0.0 0.0 20 1\n\
+            ATOM O OD1 . ASP A 20 ? 50.0 0.0 0.0 20 1\n\
+            HETATM O O1 . GOL C 1 ? 52.0 0.0 0.0 20 1\n#\n";
+        let tags = ["conn_type_id", "ptnr1_auth_asym_id", "ptnr1_auth_seq_id", "ptnr1_label_atom_id", "ptnr1_symmetry", "ptnr2_auth_asym_id", "ptnr2_auth_seq_id", "ptnr2_label_atom_id", "ptnr2_symmetry"];
+        let clashes = |conn: String| screen_coords(&(conn + "#\n" + atoms)).clashes.len();
+        let looped = |rows: &[&str]| {
+            let head: String = tags.iter().map(|t| format!("_struct_conn.{t}\n")).collect();
+            format!("data_x\nloop_\n{head}{}\n", rows.join("\n"))
+        };
+        let link = "covale A 10 ND2 1_555 B 1 C1 1_555";
+        assert_eq!(clashes("data_x\n".into()), 2);
+        assert_eq!(clashes(looped(&[link])), 1);
+        // One link on its own is written without a loop.
+        let single: String = tags.iter().zip(link.split(' ')).map(|(t, v)| format!("_struct_conn.{t} {v}\n")).collect();
+        assert_eq!(clashes(format!("data_x\n{single}")), 1);
+        // A hydrogen bond, or a link to another copy of the molecule, explains nothing here.
+        assert_eq!(clashes(looped(&["hydrog A 20 OD1 1_555 C 1 O1 1_555", link])), 1);
+        assert_eq!(clashes(looped(&["covale A 10 ND2 1_555 B 1 C1 2_655"])), 2);
+    }
+
+    #[test]
     fn mmcif_wrapped_rows_text_fields_and_quotes() {
         let head = "\
 data_test
@@ -1633,5 +2098,98 @@ ATOM CA VAL A 12 C 0.0 0.0 0.0 20.0
 ";
         let c2 = screen_coords(cif);
         assert_eq!(c2.natoms, 2);
+    }
+
+    #[test]
+    fn mmcif_single_atom_tag_value_pairs_work() {
+        let cif = "\
+data_single
+loop_
+_entry.note
+;
+_atom_site.group_PDB HETATM
+;
+_atom_site.group_PDB ATOM
+_atom_site.label_atom_id 'CA'
+_atom_site.label_comp_id
+ALA
+_atom_site.auth_asym_id A
+_atom_site.auth_seq_id 7
+_atom_site.type_symbol C
+_atom_site.Cartn_x 1.5
+_atom_site.Cartn_y 2.5
+_atom_site.Cartn_z 3.5
+_atom_site.B_iso_or_equiv 18.25
+_atom_site.pdbx_PDB_model_num 1
+";
+        let screen = screen_coords(cif);
+        assert_eq!(screen.natoms, 1);
+        assert_eq!(screen.models_in_file, 1);
+        assert!(!screen.has_h);
+        let (atoms, nmodels) = parse_mmcif_atoms(cif);
+        assert_eq!(nmodels, 1);
+        assert_eq!(atoms.len(), 1);
+        assert_eq!(atoms[0].name, "CA");
+        assert_eq!(atoms[0].res, "ALA");
+        assert_eq!(atoms[0].chain, "A");
+        assert_eq!(atoms[0].seq, 7);
+        assert!(!atoms[0].is_het);
+        assert_eq!(atoms[0].p, [1.5, 2.5, 3.5]);
+        assert!((atoms[0].b - 18.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mmcif_single_atom_water_is_skipped() {
+        let cif = "\
+data_water
+_atom_site.group_PDB HETATM
+_atom_site.label_atom_id O
+_atom_site.label_comp_id HOH
+_atom_site.auth_asym_id A
+_atom_site.auth_seq_id 1
+_atom_site.type_symbol O
+_atom_site.Cartn_x 0.0
+_atom_site.Cartn_y 0.0
+_atom_site.Cartn_z 0.0
+";
+        let screen = screen_coords(cif);
+        assert_eq!(screen.natoms, 0);
+    }
+
+    #[test]
+    fn molprobity_catches_intra_residue_1_5_and_oo_clashes_and_respects_altlocs() {
+        // Same-residue O1..O2 placed 1.9 A apart (separated by >3 bonds, acceptor...acceptor -> CLASH).
+        // Plus altloc A/B pair at identical coordinates -> MUST NOT clash against each other.
+        let pdb = "\
+HETATM    1  C1  LIG A   1       0.000   0.000   0.000  1.00 10.00           C  
+HETATM    2  O1  LIG A   1       0.000   1.400   0.000  1.00 10.00           O  
+HETATM    3  C2  LIG A   1       1.500   0.000   0.000  1.00 10.00           C  
+HETATM    4  C3  LIG A   1       3.000   0.000   0.000  1.00 10.00           C  
+HETATM    5  C4  LIG A   1       4.500   0.000   0.000  1.00 10.00           C  
+HETATM    6  O2  LIG A   1       0.000   3.300   0.000  1.00 10.00           O  
+HETATM    7  H1  LIG A   1       0.000  -1.000   0.000  1.00 10.00           H  
+ATOM      8  O  AALA A  10      10.000  10.000  10.000  0.50 10.00           O  
+ATOM      9  O  BALA A  10      10.000  10.000  10.000  0.50 10.00           O  
+";
+        let screen = screen_coords(pdb);
+        assert!(screen.has_h);
+        // O1..O2 distance = 1.90 A -> overlap = 1.40 + 1.40 - 1.90 = 0.90 >= 0.40 (intra-residue clash!)
+        assert!(screen.clashes.iter().any(|c| (c.a.contains("O1") && c.b.contains("O2")) || (c.a.contains("O2") && c.b.contains("O1"))));
+        // Altloc A and B at (10,10,10) must NOT clash with each other.
+        assert!(!screen.clashes.iter().any(|c| c.a.contains("ALA") && c.b.contains("ALA")));
+        assert!(screen.clashscore.is_some());
+    }
+
+    #[test]
+    fn molprobity_rejects_bent_hbond_allowance() {
+        // N-H...O angle is < 90 degrees (sharp bend), so no 0.60 A H-bond allowance.
+        // H at (0,0,0), N at (1,0,0), O at (0.8, 1.8, 0) -> dist(H,O) ~ 1.97, overlap = 2.40 - 1.97 = 0.43 >= 0.40
+        let pdb = "\
+ATOM      1  N   SER A   1       1.000   0.000   0.000  1.00 10.00           N  
+ATOM      2  H   SER A   1       0.000   0.000   0.000  1.00 10.00           H  
+ATOM      3  O   ASP A   5       0.800   1.800   0.000  1.00 10.00           O  
+";
+        let screen = screen_coords(pdb);
+        assert!(screen.clashes.iter().any(|c| c.a.contains(" H") || c.b.contains(" H")));
     }
 }

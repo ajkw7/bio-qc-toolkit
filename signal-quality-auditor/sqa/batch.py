@@ -11,21 +11,22 @@ from .detectors import Config
 from .io import load_csv, load_physionet
 
 SUMMARY_COLS = ["name", "verdict", "duration_s", "fs", "usable_fraction", "analysable_fraction",
-                "longest_clean_s", "dropout", "clipping", "motion", "drift", "slow_drift", "error"]
+                "longest_clean_s", "dropout", "clipping", "motion", "drift", "slow_drift", "error", "warnings"]
 
 
 def summarise(name: str, res) -> dict:
     s = res.summary
     row = dict(name=name, verdict=s["verdict"], duration_s=s["duration_s"], fs=s["fs"],
                usable_fraction=s["usable_fraction"], analysable_fraction=s["analysable_fraction"],
-               longest_clean_s=s["longest_clean_s"], slow_drift=bool(s["drift_trend"].get("flagged")), error="")
+               longest_clean_s=s["longest_clean_s"], slow_drift=bool(s["drift_trend"].get("flagged")), error="",
+               warnings="; ".join(s.get("warnings", [])))
     row.update({k: s["artefact_fraction"][k] for k in ARTEFACT_KINDS})
     return row
 
 
 def _error_row(name, exc) -> dict:
     row = {c: None for c in SUMMARY_COLS}
-    row.update(name=name, verdict="ERROR", error=f"{type(exc).__name__}: {exc}"[:200])
+    row.update(name=name, verdict="ERROR", error=f"{type(exc).__name__}: {exc}"[:200], warnings="")
     return row
 
 

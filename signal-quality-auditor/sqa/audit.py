@@ -14,6 +14,7 @@ from .detectors import (
     detect_accel_motion,
     detect_drift,
     detect_dropout_clipping,
+    detect_modality,
     fill_invalid,
     fit_trend,
     merge_close,
@@ -133,8 +134,8 @@ def _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, accel_info=Non
 
 
 def _audit(x, fs: float, kind: str = "ecg", cfg: Config | None = None, accel=None, accel_fs: float | None = None):
-    if kind not in KINDS:
-        raise ValueError(f"kind must be one of {KINDS}")
+    if kind != "auto" and kind not in KINDS:
+        raise ValueError(f"kind must be one of {KINDS} or 'auto'")
     if not np.isfinite(fs) or fs <= 0:
         raise ValueError(f"sampling rate fs must be positive, got {fs}")
     cfg = cfg or Config()
@@ -145,6 +146,16 @@ def _audit(x, fs: float, kind: str = "ecg", cfg: Config | None = None, accel=Non
 
     nan, flat, clip = detect_dropout_clipping(x, fs, cfg)
     bad = nan | flat | clip
+    mod = detect_modality(x, bad, fs)
+    declared_kind = kind
+    if kind == "auto":
+        kind = mod["inferred"] if mod["inferred"] in KINDS else "ecg"
+    kind_check = dict(
+        declared=declared_kind,
+        inferred=mod["inferred"],
+        confidence=mod["confidence"],
+        mismatch=(declared_kind != "auto" and mod["inferred"] in KINDS and mod["inferred"] != declared_kind and mod["confidence"] >= 0.7),
+    )
     xf = fill_invalid(x, bad)
     motion, low_amp, reasons, windows, amp_src = _detect_motion(xf, bad, fs, kind, cfg)
     low_amp &= ~bad
@@ -196,7 +207,13 @@ def _audit(x, fs: float, kind: str = "ecg", cfg: Config | None = None, accel=Non
     if trend.get("flagged"):
         rows.append(_trend_row(trend, n, fs))
     seg = pd.DataFrame(rows, columns=SEG_COLS)
-    return _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, accel_info), am, sig_motion
+    res = _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, accel_info)
+    res.summary["kind_check"] = kind_check
+    if kind_check["mismatch"]:
+        res.summary.setdefault("warnings", []).append(
+            f"declared kind={declared_kind!r} but signal resembles {mod['inferred']!r} (confidence={mod['confidence']:.2f})"
+        )
+    return res, am, sig_motion
 
 
 def audit(x, fs: float, kind: str = "ecg", cfg: Config | None = None, accel=None, accel_fs: float | None = None) -> AuditResult:
@@ -234,12 +251,14 @@ def audit_long(x, fs: float, kind: str = "ecg", cfg: Config | None = None, chunk
     sig_mot_all = np.zeros(n, bool) if accel is not None else None
     segs, wins, bins_l = [], [], []
     acc_stats = []
+    checks = []
     for a, b in zip(edges[:-1], edges[1:]):
         pa, pb = max(0, a - pad), min(n, b + pad)
         acc = None
         if accel is not None:
             acc = np.asarray(accel)[int(round(pa / fs * afs)) : int(round(pb / fs * afs))]
         r, am, sig_mot = _audit(x[pa:pb], fs, kind, cfg, acc, afs)
+        checks.append(r.summary["kind_check"])
         ca, cb = a - pa, b - pa
         for m in ARTEFACT_KINDS:
             masks[m][a:b] = r.masks[m][ca:cb]
@@ -312,4 +331,69 @@ def audit_long(x, fs: float, kind: str = "ecg", cfg: Config | None = None, chunk
             )
         else:
             info = dict(active_fraction=0.0, evaluated=False)
-    return _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, info)
+    res = _finalise(kind, fs, n, masks, seg, windows, bins, trend, cfg, info)
+    odd = [c for c in checks if c["mismatch"]]
+    best = max(odd or checks, key=lambda c: c["confidence"])
+    res.summary["kind_check"] = dict(best, mismatch=len(odd) > len(checks) / 2)
+    if res.summary["kind_check"]["mismatch"]:
+        res.summary.setdefault("warnings", []).append(
+            f"declared kind={best['declared']!r} but signal resembles {best['inferred']!r} in {len(odd)} of {len(checks)} chunks"
+        )
+    return res
+
+
+@dataclass
+class MultiChannelAuditResult:
+    channels: dict[str, AuditResult]
+    any_usable_mask: np.ndarray
+    all_usable_mask: np.ndarray
+    shared_artefact_mask: np.ndarray
+    best_channel: str
+    summary: dict
+
+    def to_dict(self) -> dict:
+        return dict(
+            summary=self.summary,
+            channels={name: r.summary for name, r in self.channels.items()},
+        )
+
+
+def audit_multichannel(signals: dict[str, np.ndarray] | np.ndarray, fs: float,
+                       kind: str | dict[str, str] = "ecg", cfg: Config | None = None,
+                       chunk_s: float = 1800.0, accel=None, accel_fs: float | None = None) -> MultiChannelAuditResult:
+    """Audit multiple synchronous channels and compute cross-channel usability/consensus."""
+    if isinstance(signals, np.ndarray):
+        arr = np.asarray(signals, float)
+        if arr.ndim != 2:
+            raise ValueError("2-D array expected for multi-channel signals")
+        ch_map = {f"ch{i}": arr[:, i] for i in range(arr.shape[1])}
+    else:
+        ch_map = {k: np.asarray(v, float) for k, v in signals.items()}
+    if not ch_map:
+        raise ValueError("at least one channel is required")
+
+    results: dict[str, AuditResult] = {}
+    usable_stack = []
+    for name, sig in ch_map.items():
+        ch_kind = kind[name] if isinstance(kind, dict) else kind
+        r = audit_long(sig, fs, ch_kind, cfg, chunk_s, accel, accel_fs)
+        results[name] = r
+        usable_stack.append(r.usable_mask)
+
+    stack = np.vstack(usable_stack)
+    any_usable = stack.any(axis=0)
+    all_usable = stack.all(axis=0)
+    artefact_count = (~stack).sum(axis=0)
+    shared_artefact = artefact_count >= min(2, stack.shape[0])
+    best_channel = max(results, key=lambda name: results[name].summary["usable_fraction"])
+    any_frac = float(any_usable.mean())
+    verdict = "PASS" if any_frac >= (cfg.pass_usable if cfg else 0.90) else ("FAIL" if any_frac < (cfg.fail_usable if cfg else 0.60) else "REVIEW")
+    summary = dict(
+        verdict=verdict,
+        n_channels=len(results),
+        best_channel=best_channel,
+        any_usable_fraction=any_frac,
+        all_usable_fraction=float(all_usable.mean()),
+        shared_artefact_fraction=float(shared_artefact.mean()),
+    )
+    return MultiChannelAuditResult(results, any_usable, all_usable, shared_artefact, best_channel, summary)

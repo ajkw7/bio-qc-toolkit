@@ -10,6 +10,7 @@ macro_rules! outln {
 pub mod demo;
 pub mod dose;
 pub mod expr;
+pub mod geno;
 pub mod pdb;
 pub mod report;
 pub mod util;

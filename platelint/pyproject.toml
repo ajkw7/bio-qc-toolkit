@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
 
 [project]
 name = "platelint"
@@ -13,14 +13,13 @@ license-files = ["LICENSE"]
 dependencies = ["pandas>=2.0", "numpy>=1.24", "scipy>=1.10", "matplotlib>=3.7"]
 
 [project.optional-dependencies]
-dev = ["pytest", "openpyxl>=3.1"]
 excel = ["openpyxl>=3.1"]
+
+[dependency-groups]
+dev = ["pytest", "openpyxl>=3.1"]
 
 [project.scripts]
 platelint = "platelint.cli:main"
-
-[tool.setuptools.packages.find]
-where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

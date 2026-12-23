@@ -221,3 +221,13 @@ def test_llm_hint_flows_through_run_check(demo):
 def test_llm_garbage_is_harmless(demo):
     res = run_check(demo / "spec.yaml", sensitivity=False, stability=False, llm=lambda p: "I cannot help with that")
     assert res.cfg["preprocessing.normalization"] == "none"
+
+
+def test_report_warns_when_an_unstable_hit_list_makes_the_flags_unspecific(demo):
+    from repro_checker.report import to_markdown
+
+    res = run_check(demo / "spec.yaml", grid=False)
+    assert any(e.consequential for e in res.log.entries)
+    for overlap, warned in ((0.95, False), (0.5, True)):
+        res.stability["median_jaccard"] = overlap
+        assert ("Read these flags with care" in to_markdown(res, include_images=False)) is warned

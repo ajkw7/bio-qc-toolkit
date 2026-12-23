@@ -35,6 +35,7 @@ class GeoDataset:
     expr: pd.DataFrame  # probes x samples, raw submitted values
     meta: pd.DataFrame  # samples x metadata fields (lower-cased keys)
     annotation: pd.DataFrame | None  # platform table indexed by probe id
+    kind: str = "submitted"  # submitted | counts | normalised (supplementary table) | rma (from CEL files)
 
 
 def _parse_characteristics(gsm) -> dict:
@@ -139,6 +140,38 @@ def _load_matrix_dataset(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
     )
 
 
+def _platform_annotation(gse, platform: str, log: AmbiguityLog) -> pd.DataFrame | None:
+    gpl = gse.gpls.get(platform)
+    if gpl is None or gpl.table is None or gpl.table.empty:
+        log.add("load", f"Platform {platform} has no annotation table in the SOFT file.", "Features stay as probe IDs; no probe-to-gene collapse is possible.", "high", None, "data")
+        return None
+    annotation = gpl.table.copy()
+    id_col = "ID" if "ID" in annotation.columns else annotation.columns[0]
+    annotation[id_col] = annotation[id_col].astype(str)
+    return annotation.drop_duplicates(subset=id_col).set_index(id_col)
+
+
+def _from_supplement(source: str, spec, gse, accession: str, platform: str, samples: list, cache: Path, log: AmbiguityLog) -> GeoDataset:
+    """Dataset whose values come from supplementary count tables or CEL files."""
+    from .supplement import load_cel, load_counts
+
+    if source == "cel":
+        expr, kind = load_cel(spec, gse, accession, samples, cache), "rma"
+        annotation = _platform_annotation(gse, platform, log)
+        log.add("load", f"Expression was recomputed from {expr.shape[1]} CEL files.", "RMA as in Bioconductor's affy package (background, quantile normalisation, median polish).", "low", None, "data")
+    else:
+        table = load_counts(spec, gse, accession, samples, cache, log)
+        expr, annotation, kind = table.values, table.annotation, "counts" if table.is_counts else "normalised"
+        if annotation is None:
+            log.add("load", f"{table.source} identifies genes only by ID (e.g. {list(expr.index[:3])}).", "Features keep those IDs. Give genes.alias_file (ID, symbol) to compare with gene symbols from the paper.", "medium", None, "data")
+    expr = expr[[c for c in expr.columns if c in samples]]
+    if expr.shape[1] < len(samples):
+        missing = [n for n in samples if n not in expr.columns]
+        log.add("load", f"{len(missing)} sample(s) have no column in the expression table: {missing[:8]}.", "Dropped them from the analysis.", "medium", None, "data")
+    first = lambda key: (gse.metadata.get(key) or [""])[0]  # noqa: E731
+    return GeoDataset(accession, first("title"), first("summary"), platform, expr, _meta_from_gse(gse).loc[list(expr.columns)], annotation, kind)
+
+
 def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
     if spec.path("geo.matrix_path") is not None:
         return _load_matrix_dataset(spec, log)
@@ -147,6 +180,10 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
 
     accession = spec.get("geo.accession", "UNKNOWN")
     soft = spec.path("geo.soft_path")
+    cache = spec.path("geo.cache_dir") or Path("geo_cache")
+    wanted_source = spec.get("geo.source", "auto")
+    if wanted_source not in {"auto", "submitted", "counts", "cel"}:
+        raise ReproError(f"geo.source {wanted_source!r} must be auto, submitted, counts or cel.")
     try:
         if soft is not None:
             if not soft.exists():
@@ -155,9 +192,8 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
         else:
             if accession == "UNKNOWN":
                 raise ReproError("Spec needs geo.accession or geo.soft_path.")
-            dest = spec.path("geo.cache_dir") or Path("geo_cache")
-            dest.mkdir(parents=True, exist_ok=True)
-            gse = GEOparse.get_GEO(geo=accession, destdir=str(dest), silent=True)
+            cache.mkdir(parents=True, exist_ok=True)
+            gse = GEOparse.get_GEO(geo=accession, destdir=str(cache), silent=True)
     except ReproError:
         raise
     except Exception as exc:  # network errors, malformed SOFT, ...
@@ -168,6 +204,13 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
 
     if not gse.gsms:
         raise ReproError(f"GEO series {accession} contains no samples.")
+    if accession == "UNKNOWN":
+        accession = (gse.metadata.get("geo_accession") or [accession])[0]
+
+    has_values = any(t is not None and not t.empty and {"ID_REF", "VALUE"} <= set(t.columns) for t in (g.table for g in gse.gsms.values()))
+    source = wanted_source
+    if source == "auto":
+        source = "submitted" if has_values and not spec.get("geo.counts_file") else "counts"
 
     # ---- platform choice
     platform_of = {name: (gsm.metadata.get("platform_id") or [None])[0] for name, gsm in gse.gsms.items()}
@@ -177,6 +220,8 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
         if wanted not in counts:
             raise ReproError(f"geo.platform {wanted!r} not in {accession} (available: {dict(counts)}).")
         platform = wanted
+    elif len(counts) > 1 and source == "counts":
+        platform = " + ".join(sorted(str(p) for p in counts))  # one library may be split over sequencer models
     elif len(counts) > 1:
         platform = counts.most_common(1)[0][0]
         log.add(
@@ -192,6 +237,9 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
         platform = next(iter(counts))
 
     # ---- expression matrix
+    samples = [name for name in gse.gsms if wanted is None and source == "counts" or platform_of[name] == platform]
+    if source != "submitted":
+        return _from_supplement(source, spec, gse, accession, platform, samples, cache, log)
     columns: dict[str, pd.Series] = {}
     empty: list[str] = []
     dup_probes = 0
@@ -211,7 +259,7 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
     if not columns:
         raise ReproError(
             f"No sample in {accession} carries an expression table (ID_REF/VALUE). "
-            "This is typical of RNA-seq series whose counts sit in supplementary files; this tool cannot use those."
+            "Leave geo.source at auto (or set it to counts or cel) to use the supplementary files."
         )
     if empty:
         log.add("load", f"{len(empty)} sample(s) have no expression table: {empty[:8]}.", "Dropped them from the analysis.", "medium", None, "data")
@@ -220,29 +268,8 @@ def load_geo(spec: MethodsSpec, log: AmbiguityLog) -> GeoDataset:
     expr = pd.DataFrame(columns)
 
     # ---- sample metadata
-    rows = {}
-    for name in expr.columns:
-        gsm = gse.gsms[name]
-        source = gsm.metadata.get("source_name_ch1") or gsm.metadata.get("source_name_ch2") or []
-        row = {
-            "title": " ".join(gsm.metadata.get("title", [])),
-            "source_name": " ".join(source),
-            "description": " ".join(gsm.metadata.get("description", [])),
-        }
-        row.update(_parse_characteristics(gsm))
-        rows[name] = row
-    meta = pd.DataFrame.from_dict(rows, orient="index")
-
-    # ---- platform annotation
-    annotation = None
-    gpl = gse.gpls.get(platform)
-    if gpl is not None and gpl.table is not None and not gpl.table.empty:
-        annotation = gpl.table.copy()
-        id_col = "ID" if "ID" in annotation.columns else annotation.columns[0]
-        annotation[id_col] = annotation[id_col].astype(str)
-        annotation = annotation.drop_duplicates(subset=id_col).set_index(id_col)
-    else:
-        log.add("load", f"Platform {platform} has no annotation table in the SOFT file.", "Features stay as probe IDs; no probe-to-gene collapse is possible.", "high", None, "data")
+    meta = _meta_from_gse(gse).loc[list(expr.columns)]
+    annotation = _platform_annotation(gse, platform, log)
 
     meta_get = lambda key: (gse.metadata.get(key) or [""])[0]  # noqa: E731
     return GeoDataset(
@@ -298,7 +325,10 @@ def probe_to_gene(
         raise ReproError(f"preprocessing.multi_gene {multi_gene!r} must be 'first' or 'drop'.")
     ann = dataset.annotation
     if ann is None:
-        return None
+        if not alias:
+            return None
+        ids = dataset.expr.index.to_series()
+        return ids.map(lambda s: canon_symbol(s, alias))
     lowered = {c.lower(): c for c in ann.columns}
     if gene_column:
         col = lowered.get(str(gene_column).lower())

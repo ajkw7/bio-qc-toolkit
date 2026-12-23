@@ -19,7 +19,7 @@ Design notes
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,7 @@ class Thresholds:
     alpha: float = 0.01
     n_perm: int = 999
     min_wells: int = 48            # below this, spatial checks are skipped
-    min_group: int = 3             # conditions with fewer wells cannot be residualised
+    min_group: int = 2             # paired values still provide a within-condition residual
     edge_d_warn: float = 0.5
     edge_d_fail: float = 1.0
     drift_warn: float = 1.0        # plate-wide linear drift, in noise SDs, first to last row/col
@@ -47,12 +47,35 @@ class Thresholds:
     moran_fail: float = 0.25
     hotspot_d_warn: float = 0.5    # window-mean offset in noise SDs
     hotspot_d_fail: float = 1.0
+    hotspot_clip: float = 3.0      # residuals are clipped at this many noise SDs before the window scan
     assoc_v_fail: float = 0.40     # chance-corrected Cramer's V for condition vs position
     join_excess_warn: float = 0.05  # extra fraction of same-condition neighbours vs chance
     join_excess_fail: float = 0.25
     zprime_warn: float = 0.5
     zprime_fail: float = 0.0
     seed: int = 12345
+
+    def validate(self) -> None:
+        """Raise ValueError for settings that cannot work, such as a warn level above its fail level."""
+        for f in fields(self):
+            if not math.isfinite(getattr(self, f.name)):
+                raise ValueError(f"{f.name} must be a finite number")
+        if not 0 < self.alpha < 1:
+            raise ValueError(f"alpha must be between 0 and 1, got {self.alpha}")
+        if self.n_perm < 1 or 1 / (self.n_perm + 1) >= self.alpha:
+            raise ValueError(f"n_perm={self.n_perm} is too few permutations to ever reach p < alpha={self.alpha}; "
+                             f"use at least {math.floor(1 / self.alpha)}")
+        for name, least in (("min_wells", 1), ("min_group", 2), ("seed", 0)):
+            if getattr(self, name) < least:
+                raise ValueError(f"{name} must be at least {least}, got {getattr(self, name)}")
+        if self.hotspot_clip <= 0:
+            raise ValueError(f"hotspot_clip must be positive, got {self.hotspot_clip}")
+        for name in ("edge_d", "drift", "eps2", "moran", "hotspot_d", "join_excess"):
+            warn, fail = getattr(self, f"{name}_warn"), getattr(self, f"{name}_fail")
+            if warn > fail:
+                raise ValueError(f"{name}_warn ({warn}) must not be above {name}_fail ({fail})")
+        if self.zprime_fail > self.zprime_warn:  # Z' is better when higher
+            raise ValueError(f"zprime_fail ({self.zprime_fail}) must not be above zprime_warn ({self.zprime_warn})")
 
 
 def _json_safe(v):
@@ -91,19 +114,53 @@ def worst(results: list[CheckResult]) -> str:
 # ----------------------------------------------------------------------------------------------
 
 def residualise(d: pd.DataFrame, th: Thresholds) -> tuple[pd.DataFrame, dict]:
-    """Within-condition residuals. Returns the wells that could be residualised plus metadata."""
+    """Within-condition residuals. Returns the wells that could be residualised plus metadata.
+
+    Also handles small-replicate plates (`n == 2` duplicates with exact finite-group metadata,
+    and `n == 1` unreplicated labeled plates backed by replicated control wells).
+    """
     d = d.reset_index(drop=True)
     has_cond = "condition" in d.columns and d["condition"].notna().sum() > 0
+    residual_mode = "within_condition" if has_cond else "plate_median"
     if has_cond:
         g = d["condition"].astype(str).where(d["condition"].notna(), "__none__")
         size = g.map(g.value_counts())
+        rep_counts = g[g != "__none__"].value_counts()
+        median_reps = float(rep_counts.median()) if len(rep_counts) else 0.0
+        min_reps = int(rep_counts.min()) if len(rep_counts) else 0
         keep = (size >= th.min_group) & (g != "__none__")
-        med = d["value"].groupby(g).transform("median")
+        if int(keep.sum()) < th.min_wells and len(d) >= th.min_wells:
+            # Unreplicated labeled plate (e.g. primary screen with n=1 sample conditions):
+            # use replicated controls when sufficiently distributed across the plate.
+            if "role" in d.columns:
+                ctrl_mask = is_control(d["role"])
+                n_ctrl_edge = int((ctrl_mask & (d["ring"] == 0)).sum())
+                n_ctrl_inner = int((ctrl_mask & (d["ring"] >= 1)).sum())
+            else:
+                ctrl_mask = pd.Series(False, index=d.index)
+                n_ctrl_edge, n_ctrl_inner = 0, 0
+            if int(ctrl_mask.sum()) >= 16 and n_ctrl_edge >= 4 and n_ctrl_inner >= 4:
+                ctrl_g = g.where(ctrl_mask, "__ctrl__")
+                ctrl_med = d["value"].groupby(ctrl_g).transform("median")
+                med = ctrl_med.where(ctrl_mask, d["value"].median())
+                keep = pd.Series(True, index=d.index)
+                size = pd.Series(1, index=d.index).where(~ctrl_mask, ctrl_g.map(ctrl_g.value_counts()))
+                residual_mode = "controls_plus_plate"
+            else:
+                med = d["value"].groupby(g).transform("median")
+        else:
+            med = d["value"].groupby(g).transform("median")
     else:
+        g = pd.Series("__all__", index=d.index)
+        size = pd.Series(len(d), index=d.index)
+        median_reps = float(len(d))
+        min_reps = int(len(d))
         keep = pd.Series(True, index=d.index)
         med = pd.Series(d["value"].median(), index=d.index)
     used = d[keep].copy()
     used["_med"] = med[keep]
+    used["_group_id"] = g[keep].astype(str)
+    used["_group_n"] = size[keep].astype(int)
     n_dropped = int((~keep).sum())
 
     if "role" in used.columns:
@@ -118,10 +175,12 @@ def residualise(d: pd.DataFrame, th: Thresholds) -> tuple[pd.DataFrame, dict]:
         n_dropped += int((~pos_mask).sum())
         used = used[pos_mask].copy()
         used["resid"] = np.log(used["value"] / used["_med"])
+        used["_y"] = np.log(used["value"])
         scale_note = "log-ratio (ln(value / condition median))"
         scale = "log"
     else:
         used["resid"] = used["value"] - used["_med"]
+        used["_y"] = used["value"].astype(float)
         scale_note = "additive (value - condition median)"
         scale = "additive"
 
@@ -133,15 +192,35 @@ def residualise(d: pd.DataFrame, th: Thresholds) -> tuple[pd.DataFrame, dict]:
         "note": scale_note,
         "n_dropped": n_dropped,
         "has_conditions": has_cond,
+        "residual_mode": residual_mode,
+        "median_reps": median_reps,
+        "min_reps": min_reps,
     }
 
 
 def local_sigma(used: pd.DataFrame) -> float:
-    """Robust noise SD from differences between rook-adjacent wells (insensitive to smooth gradients)."""
+    """Robust noise SD from differences between rook-adjacent wells.
+
+    When condition group sizes are small (e.g. `n == 2`), excludes same-condition
+    adjacent pairs and applies exact finite-group variance scaling
+    `sqrt((n_u - 1)/n_u + (n_v - 1)/n_v)` so `sigma` is unbiased.
+    """
     e = neighbour_edges(used["row"].to_numpy(), used["col"].to_numpy())
     r = used["resid"].to_numpy()
     if len(e) >= 10:
-        diff = r[e[:, 0]] - r[e[:, 1]]
+        u, v = e[:, 0], e[:, 1]
+        if "_group_n" in used.columns and "_group_id" in used.columns:
+            gn = used["_group_n"].to_numpy(dtype=float)
+            gid = used["_group_id"].to_numpy()
+            cross = (gid[u] != gid[v]) & (gn[u] >= 2) & (gn[v] >= 2)
+            if int(cross.sum()) >= 10:
+                u, v = u[cross], v[cross]
+                scale = np.sqrt((gn[u] - 1.0) / gn[u] + (gn[v] - 1.0) / gn[v])
+                norm_diff = (r[u] - r[v]) / scale
+                s = 1.4826 * np.median(np.abs(norm_diff - np.median(norm_diff)))
+                if s > 0:
+                    return float(s)
+        diff = r[u] - r[v]
         s = 1.4826 * np.median(np.abs(diff - np.median(diff))) / np.sqrt(2)
         if s > 0:
             return float(s)
@@ -150,6 +229,15 @@ def local_sigma(used: pd.DataFrame) -> float:
         return float(s)
     s = float(np.std(r))
     return s if s > 0 else 1.0
+
+
+def _fwl_demean(df: pd.DataFrame, col: str) -> np.ndarray:
+    """Frisch-Waugh-Lovell within-condition demeaning for unbiased small-replicate fits."""
+    vals = df[col].to_numpy(dtype=float)
+    if "_group_id" not in df.columns:
+        return vals - np.mean(vals)
+    means = df.groupby("_group_id")[col].transform("mean").to_numpy(dtype=float)
+    return vals - means
 
 
 def _fmt_pct(x: float, ratio: bool, typical: float) -> float:
@@ -215,12 +303,37 @@ def _plane_fit(used: pd.DataFrame):
 # ----------------------------------------------------------------------------------------------
 
 def check_edge(used, sigma, meta, th) -> CheckResult:
-    edge = used.loc[used["ring"] == 0, "resid"].to_numpy()
-    inner = used.loc[used["ring"] >= 2, "resid"].to_numpy() if (used["ring"] >= 2).sum() >= 8 else used.loc[used["ring"] >= 1, "resid"].to_numpy()
-    if len(edge) < 8 or len(inner) < 8:
-        return CheckResult("edge_effect", "skip", "too few edge or interior wells with replicate conditions")
-    ref_med = float(np.median(inner))
-    diff = float(np.median(edge) - ref_med)
+    if meta.get("residual_mode") == "controls_plus_plate" and "role" in used.columns:
+        ctrl = used[is_control(used["role"])]
+        c_edge = ctrl.loc[ctrl["ring"] == 0, "resid"].to_numpy()
+        c_inner = ctrl.loc[ctrl["ring"] >= 1, "resid"].to_numpy()
+        if len(c_edge) >= 4 and len(c_inner) >= 4:
+            used_edge, used_inner = c_edge, c_inner
+        else:
+            used_edge = used.loc[used["ring"] == 0, "resid"].to_numpy()
+            used_inner = used.loc[used["ring"] >= 2, "resid"].to_numpy() if (used["ring"] >= 2).sum() >= 8 else used.loc[used["ring"] >= 1, "resid"].to_numpy()
+        edge, inner = used_edge, used_inner
+        if len(edge) < 4 or len(inner) < 4:
+            return CheckResult("edge_effect", "skip", "too few edge or interior wells with replicate conditions")
+        ref_med = float(np.median(inner))
+        diff = float(np.median(edge) - ref_med)
+    else:
+        edge = used.loc[used["ring"] == 0, "resid"].to_numpy()
+        inner = used.loc[used["ring"] >= 2, "resid"].to_numpy() if (used["ring"] >= 2).sum() >= 8 else used.loc[used["ring"] >= 1, "resid"].to_numpy()
+        if len(edge) < 8 or len(inner) < 8:
+            return CheckResult("edge_effect", "skip", "too few edge or interior wells with replicate conditions")
+        ref_med = float(np.median(inner))
+        diff = float(np.median(edge) - ref_med)
+        # For small-replicate plates (n==2), use FWL fixed-effects regression to avoid
+        # 50% midpoint attenuation of the edge-effect estimate.
+        if meta.get("has_conditions") and meta.get("median_reps", 99) < 3 and "_y" in used.columns:
+            sub = used[(used["ring"] == 0) | (used["ring"] >= (2 if (used["ring"] >= 2).sum() >= 8 else 1))].copy()
+            sub["_is_edge"] = (sub["ring"] == 0).astype(float)
+            y_dm = _fwl_demean(sub, "_y")
+            x_dm = _fwl_demean(sub, "_is_edge")
+            denom = float(np.dot(x_dm, x_dm))
+            if denom > 1e-12:
+                diff = float(np.dot(x_dm, y_dm) / denom)
     d = diff / sigma
     p = float(stats.mannwhitneyu(edge, inner, alternative="two-sided").pvalue)
     pct = _fmt_pct(diff, meta["ratio"], meta["typical"])
@@ -247,7 +360,23 @@ def check_gradient(used, sigma, meta, th):
     if len(inner) < 24 or n_r < 3 or n_c < 3:
         sk = CheckResult("gradient", "skip", "too few interior wells")
         return sk, CheckResult("row_col_effect", "skip", "too few interior wells")
-    beta, se, res, dof = _plane_fit(inner)
+    if meta.get("has_conditions") and meta.get("median_reps", 99) < 3 and "_y" in inner.columns and "_group_id" in inner.columns:
+        # FWL fixed-effects plane fit: exact unbiased slope estimates at n == 2.
+        y_dm = _fwl_demean(inner, "_y")
+        r_dm = _fwl_demean(inner, "row")
+        c_dm = _fwl_demean(inner, "col")
+        X_dm = np.column_stack([r_dm, c_dm])
+        n_groups = int(inner["_group_id"].nunique())
+        dof = max(1, len(inner) - n_groups - 2)
+        b_rc, *_ = np.linalg.lstsq(X_dm, y_dm, rcond=None)
+        res = y_dm - X_dm @ b_rc
+        s2 = float(np.dot(res, res) / dof)
+        cov = s2 * np.linalg.pinv(X_dm.T @ X_dm)
+        se_rc = np.sqrt(np.maximum(np.diag(cov), 0.0))
+        beta = np.array([0.0, float(b_rc[0]), float(b_rc[1])])
+        se = np.array([0.0, float(se_rc[0]), float(se_rc[1])])
+    else:
+        beta, se, res, dof = _plane_fit(inner)
     out, worst_drift, worst_p, worst_axis = {}, 0.0, 1.0, ""
     for k, (name, span) in enumerate((("row", n_r - 1), ("col", n_c - 1)), start=1):
         t = beta[k] / se[k] if se[k] and np.isfinite(se[k]) else 0.0
@@ -389,12 +518,15 @@ def _box_sums_batch(grids: np.ndarray, k: int) -> np.ndarray:
 
 def check_hotspot(used, sigma, meta, th, rng, fmt: PlateFormat, edge=True, plane=True) -> CheckResult:
     """Scan statistic for a localised patch: largest windowed mean of the residuals (3x3 and 5x5 windows),
-    in units of the local noise SD, compared with the null distribution of the same maximum under projected
-    Gaussian noise, so scanning many windows and detrending degrees of freedom are paid for."""
+    in units of the local noise SD, compared with the same maximum after shuffling the residuals over wells, so
+    scanning many windows and detrending degrees of freedom are paid for without assuming Gaussian noise.
+    Residuals are clipped at `hotspot_clip` SDs first: a patch is several wells moving together, and one or two
+    strong hits in a window must not look like one."""
     n = len(used)
     X = _detrend_matrix(used, edge, plane)
     y = used["resid"].to_numpy()
-    _, _, z, _ = _huber_ols(X, y)
+    _, _, raw, _ = _huber_ols(X, y)
+    z = np.clip(raw, -th.hotspot_clip * sigma, th.hotspot_clip * sigma)
     r, c = used["row"].to_numpy(), used["col"].to_numpy()
     mask = np.zeros((fmt.n_rows, fmt.n_cols), dtype=float)
     mask[r, c] = 1.0
@@ -411,6 +543,7 @@ def check_hotspot(used, sigma, meta, th, rng, fmt: PlateFormat, edge=True, plane
         best_stat = np.zeros(b, dtype=float)
         best_where = np.zeros((b, 2), dtype=int)
         best_mean = np.zeros(b, dtype=float)
+        best_k = np.zeros(b, dtype=int)
         for k, cnt, ok in zip(ks, counts, valid):
             if not ok.any():
                 continue
@@ -426,24 +559,27 @@ def check_hotspot(used, sigma, meta, th, rng, fmt: PlateFormat, edge=True, plane
                 best_where[better, 0] = rr[better]
                 best_where[better, 1] = cc[better]
                 best_mean[better] = avg[np.arange(b)[better], rr[better], cc[better]]
-        return best_stat, best_where, best_mean
+                best_k[better] = k
+        return best_stat, best_where, best_mean, best_k
 
-    obs_s, obs_w, obs_m = scan_batch(z[None, :])
+    obs_s, obs_w, obs_m, obs_k = scan_batch(z[None, :])
     obs, where, mean = float(obs_s[0]), (int(obs_w[0, 0]), int(obs_w[0, 1])), float(obs_m[0])
+    half = int(obs_k[0]) // 2
+    in_window = (np.abs(r - where[0]) <= half) & (np.abs(c - where[1]) <= half)
 
-    # Orthonormal basis of detrending subspace so simulated null noise pays the same projection df
+    # Orthonormal basis of detrending subspace so the shuffled residuals pay the same projection df
     Q, _ = np.linalg.qr(X, mode="reduced")
     null = np.empty(th.n_perm, dtype=float)
     batch = 256
     for start in range(0, th.n_perm, batch):
         end = min(start + batch, th.n_perm)
-        Z = rng.normal(0.0, sigma, size=(end - start, n))
+        Z = z[_perm_matrix(n, end - start, rng)]
         Z -= (Z @ Q) @ Q.T
         null[start:end] = scan_batch(Z)[0]
 
     p = float((1 + (null >= obs).sum()) / (th.n_perm + 1))
     d = abs(mean) / sigma
-    pct = _fmt_pct(mean, meta["ratio"], meta["typical"])
+    pct = _fmt_pct(float(raw[in_window].mean()), meta["ratio"], meta["typical"])   # unclipped size, for the reader
     status = _status(p, d, th.hotspot_d_warn, th.hotspot_d_fail, th.alpha)
     loc = well_name(where[0], where[1])
     if status == "pass":
@@ -611,7 +747,11 @@ def check_controls(d: pd.DataFrame, th: Thresholds, edge_flagged: bool, rng=None
     if "value" not in c.columns:      # layout-only evaluation (no measurements yet)
         return res
     pos, neg = c[roles == "pos"]["value"], c[roles == "neg"]["value"]
-    if len(pos) >= 3 and len(neg) >= 3:
+    # Two replicates are enough to estimate separation and spread.  Report the
+    # measured Z' at its normal severity; do not silently downgrade a poor plate
+    # just because the control groups are small.  The report includes n below so
+    # users can judge the larger uncertainty.
+    if len(pos) >= 2 and len(neg) >= 2:
         zp = _zprime(pos, neg)
         zp_rob = _zprime_robust(pos, neg)
         stats_q = {"z_prime": zp, "z_prime_robust": zp_rob}
@@ -621,8 +761,8 @@ def check_controls(d: pd.DataFrame, th: Thresholds, edge_flagged: bool, rng=None
             msg += " (drop likely driven by outlier control well(s))"
         ce = c[c["is_edge"]]; ci = c[~c["is_edge"]]
         re_ = canonical_role(ce["role"]); ri = canonical_role(ci["role"])
-        if all(len(ce[re_ == r]) >= 3 for r in ("pos", "neg")) and \
-                all(len(ci[ri == r]) >= 3 for r in ("pos", "neg")):
+        if all(len(ce[re_ == r]) >= 2 for r in ("pos", "neg")) and \
+                all(len(ci[ri == r]) >= 2 for r in ("pos", "neg")):
             ze = _zprime(ce[re_ == "pos"]["value"], ce[re_ == "neg"]["value"])
             zi = _zprime(ci[ri == "pos"]["value"], ci[ri == "neg"]["value"])
             stats_q.update({"z_prime_edge": ze, "z_prime_interior": zi})
@@ -639,6 +779,7 @@ def check_controls(d: pd.DataFrame, th: Thresholds, edge_flagged: bool, rng=None
         if drift:
             msg += "; " + "; ".join(drift)
             s = max([s, "warn"], key=STATUS_RANK.get)
+        stats_q.update({"n_positive": len(pos), "n_negative": len(neg)})
         res.append(CheckResult("control_quality", s, msg, stats_q))
     return res
 

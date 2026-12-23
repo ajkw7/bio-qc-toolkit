@@ -62,12 +62,16 @@ def estimate_flatfield(
     stack: str = "error",
     dark_offset: float = 0.0,
     bit_depth: Optional[int] = None,
+    series: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
-    """Flat-field (mean 1, float32) at the pixel size of the first readable image."""
+    """Flat-field (mean 1, float32) at the pixel size of the first readable image.
+
+    ``series`` gives the image series to read from each path (default: the first).
+    """
     coefs, shape = [], None
-    for p in paths:
+    for p, s in zip(paths, series if series is not None else [0] * len(paths)):
         try:
-            raw = load_image(p, channel=channel, stack=stack, rgb_any_dtype=(modality == "brightfield"))
+            raw = load_image(p, channel=channel, stack=stack, rgb_any_dtype=(modality == "brightfield"), series=s)
             if dark_offset > 0:
                 arr_sub = np.maximum(raw.astype(np.float32) - float(dark_offset), 0.0)
                 if bit_depth is not None:
@@ -140,12 +144,13 @@ def save_flatfields(
                     flat = None
         if flat is None:
             paths = [r["path"] for r in rows]
+            series = [int(r["series"]) if np.isfinite(r.get("series", np.nan)) else 0 for r in rows]
             ch_val = rows[0].get("channel")
             has_ch = "channel" in df.columns and ch_val is not None and np.isfinite(ch_val)
             ch = int(ch_val) if has_ch else channel
             try:
                 flat = estimate_flatfield(
-                    paths, modality, ch, stack, dark_offset=dark_offset, bit_depth=bit_depth
+                    paths, modality, ch, stack, dark_offset=dark_offset, bit_depth=bit_depth, series=series
                 )
             except ValueError:
                 continue

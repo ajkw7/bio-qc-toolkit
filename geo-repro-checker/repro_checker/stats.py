@@ -11,8 +11,9 @@ from .errors import ReproError
 
 
 # --------------------------------------------------------------------------- normalisation
-def quantile_normalize(X: pd.DataFrame) -> pd.DataFrame:
-    """Quantile normalisation with tie-averaging (Bolstad / limma::normalizeQuantiles)."""
+def quantile_normalize(X: pd.DataFrame, ties: str = "mean") -> pd.DataFrame:
+    """Quantile normalisation (Bolstad). Tied values get the mean of the quantiles they span, or with
+    ``ties="midrank"`` the quantile at their average rank, which is what affy/preprocessCore does."""
     if X.shape[0] == 0 or X.shape[1] == 0:
         return X.copy()
     a = X.to_numpy(float)
@@ -22,7 +23,11 @@ def quantile_normalize(X: pd.DataFrame) -> pd.DataFrame:
         order = np.argsort(a[:, j], kind="stable")
         sorted_col = a[order, j]
         _, inv, counts = np.unique(sorted_col, return_inverse=True, return_counts=True)
-        group_means = np.bincount(inv, weights=mean_sorted) / counts
+        if ties == "midrank":
+            mid = np.cumsum(counts) - (counts + 1) / 2.0
+            group_means = (mean_sorted[np.floor(mid).astype(int)] + mean_sorted[np.ceil(mid).astype(int)]) / 2.0
+        else:
+            group_means = np.bincount(inv, weights=mean_sorted) / counts
         out[order, j] = group_means[inv]
     return pd.DataFrame(out, index=X.index, columns=X.columns)
 
@@ -221,6 +226,16 @@ def _rowwise_lm_with_nans(A: np.ndarray, is_case: np.ndarray, cov: np.ndarray | 
 
 
 # --------------------------------------------------------------------------- differential expression
+def adjust_pvalues(p: np.ndarray, mtc: str) -> np.ndarray:
+    """Multiple-testing correction by its spec name."""
+    if mtc == "none":
+        return p.copy()
+    methods = {"BH": "fdr_bh", "bonferroni": "bonferroni", "holm": "holm"}
+    if mtc not in methods:
+        raise ReproError(f"Unknown multiple_testing {mtc!r}")
+    return multipletests(p, method=methods[mtc])[1]
+
+
 def differential_expression(
     X: pd.DataFrame, is_case: np.ndarray, test: str, mtc: str, covariates: pd.DataFrame | None = None
 ) -> pd.DataFrame:
@@ -280,16 +295,7 @@ def differential_expression(
         raise ReproError(f"Unknown test {test!r}")
 
     p = np.where(np.isfinite(p), p, 1.0)
-    if mtc == "BH":
-        padj = multipletests(p, method="fdr_bh")[1]
-    elif mtc == "bonferroni":
-        padj = multipletests(p, method="bonferroni")[1]
-    elif mtc == "holm":
-        padj = multipletests(p, method="holm")[1]
-    elif mtc == "none":
-        padj = p.copy()
-    else:
-        raise ReproError(f"Unknown multiple_testing {mtc!r}")
+    padj = adjust_pvalues(p, mtc)
 
     return pd.DataFrame(
         {"log2FC": lfc if use_lm else mc - mt, "mean_case": mc, "mean_ctrl": mt, "stat": stat, "pvalue": p, "padj": padj},

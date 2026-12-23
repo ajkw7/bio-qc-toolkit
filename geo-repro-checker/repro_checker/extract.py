@@ -54,7 +54,7 @@ def _anthropic_complete(model: str):
     try:
         import anthropic
     except ImportError as exc:
-        raise ReproError("LLM extraction needs the `anthropic` package (pip install anthropic).") from exc
+        raise ReproError("LLM extraction needs the `anthropic` package (uv sync --extra llm).") from exc
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise ReproError("LLM extraction needs ANTHROPIC_API_KEY in the environment.")
     client = anthropic.Anthropic()

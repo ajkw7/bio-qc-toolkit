@@ -8,7 +8,7 @@ import tifffile
 
 from microqc import run_qc
 from microqc.cli import main
-from microqc.io import load_image, to_float
+from microqc.io import MicroQCWarning, find_images, load_image, to_float
 from microqc.metrics import analyze_image, blur_metrics, illumination_metrics, to_gray
 from microqc.pipeline import assign_group
 
@@ -452,6 +452,27 @@ def test_ome_axes_multichannel_and_dtypes(tmp_path):
     assert to_float(u12, bit_depth=12).max() == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("thumbnails", ["none", "flagged"])
+def test_float_scale_is_shared_by_a_group(tmp_path, thumbnails):
+    # One 12-bit series saved as float: the dim images peak below 255, the bright ones above.
+    base = synth.fluorescence(1).astype(np.float32)
+    for i in range(6):
+        _write(tmp_path, f"img{i}.tif", base / base.max() * (200.0 if i % 2 else 400.0))
+    df = run_qc([tmp_path], workers=1, thumbnails=thumbnails).sort_values("path")
+    fg = df["log10_fg_signal"].to_numpy()
+    np.testing.assert_allclose(fg[0::2] - fg[1::2], np.log10(2.0), atol=0.02)
+    assert set(df["_float_scale"]) == {65535.0}
+
+    # Another group keeps its own scale, and integer images are untouched.
+    other = tmp_path / "unit"
+    other.mkdir()
+    _write(other, "u.tif", base / base.max())
+    _write(other, "int.tif", (base / base.max() * 60000).astype(np.uint16))
+    df = run_qc([tmp_path], workers=1, group_by="folder", thumbnails="none")
+    by = {p.name: s for p, s in zip(map(Path, df["path"]), df["_float_scale"])}
+    assert by["u.tif"] == 1.0 and by["img0.tif"] == 65535.0 and np.isnan(by["int.tif"])
+
+
 def test_channel_all_single_pass(tmp_path):
     for i in range(5):
         c0 = synth.fluorescence(10 + i)
@@ -567,6 +588,140 @@ def test_config_reference_and_fail_above(tmp_path):
     assert rc == 1
     csv = pd.read_csv(out_blur / "qc_scores.csv")
     assert (csv["flags"].str.contains("blur")).all()
+
+
+def test_float_scale_comes_from_the_reference(tmp_path, capsys):
+    import json
+
+    base = synth.fluorescence(1).astype(np.float32) / synth.fluorescence(1).max()
+    for name, peak in (("ref", 400.0), ("new", 200.0)):  # guessed on their own: 65535 and 255
+        (tmp_path / name).mkdir()
+        for i in range(5):
+            _write(tmp_path / name, f"i{i}.tif", base * peak)
+    ref_file = tmp_path / "ref.json"
+    args = ["-j", "1", "--thumbnails", "none"]
+    assert main([str(tmp_path / "ref"), "-o", str(tmp_path / "o1"), *args, "--save-reference", str(ref_file)]) == 0
+    capsys.readouterr()
+
+    def staining_z(*extra):
+        cmd = [str(tmp_path / "new"), "-o", str(tmp_path / "o2"), *args, "--reference", str(ref_file), *extra]
+        assert main(cmd) == 0
+        return pd.read_csv(tmp_path / "o2" / "qc_scores.csv")["staining_z"], capsys.readouterr().err
+
+    # Half as bright is log10(2) below the reference, at the minimum spread of 0.03.
+    z, err = staining_z()
+    np.testing.assert_allclose(z, -np.log10(2) / 0.03, rtol=0.05)
+    assert "warning" not in err
+
+    # A reference from before the scale was recorded: warn, and guess as before.
+    old = json.loads(ref_file.read_text())
+    assert old.pop("float_scales") == {"all": 65535.0} and old.pop("overall_float_scale") == 65535.0
+    ref_file.write_text(json.dumps(old))
+    z, err = staining_z()
+    assert (z > 10).all() and "microqc: warning:" in err and "does not record the float scale" in err
+    assert "warning" not in staining_z("--bit-depth", "16")[1]
+
+
+def test_reference_float_scale_with_bit_depth_and_mixed_groups(tmp_path):
+    from microqc import fit_reference
+    from microqc.scoring import reference_float_scale
+
+    base = synth.fluorescence(1).astype(np.float32) / synth.fluorescence(1).max()
+    for name, img in (("a", base), ("b", base * 4000), ("ints", (base * 60000).astype(np.uint16))):
+        (tmp_path / name).mkdir()
+        for i in range(4):
+            _write(tmp_path / name, f"i{i}.tif", img)
+    kw = dict(group_by="folder", workers=1, thumbnails=False)
+    ref = fit_reference(run_qc([tmp_path], **kw))
+    assert ref["float_scales"] == {"a": 1.0, "b": 65535.0, "ints": None}
+    assert reference_float_scale(ref, "b") == 65535.0
+    assert reference_float_scale(ref, "unseen") is None  # scored against all groups, which do not share a scale
+    with pytest.warns(MicroQCWarning, match="no single float scale"):
+        run_qc([tmp_path / "a"], group_by="all", workers=1, thumbnails=False, reference=ref)
+
+    ref = fit_reference(run_qc([tmp_path / "b"], **kw, bit_depth=12))
+    assert ref["float_scales"] == {"b": 4095.0}
+    df = run_qc([tmp_path / "b"], **kw, reference=ref)
+    assert set(df["_float_scale"]) == {4095.0} and df["staining_z"].abs().max() < 1e-6
+
+
+def test_vendor_formats_are_skipped_with_a_warning(tmp_path, capsys):
+    data = tmp_path / "d"
+    (data / "sub").mkdir(parents=True)
+    _write(data, "ok.tif", synth.fluorescence(1))
+    for name in ("a.czi", "b.ND2", "sub/c.lif", "notes.txt"):
+        (data / name).write_bytes(b"x")
+    with pytest.warns(MicroQCWarning, match=r"skipped 3 file\(s\).*1 CZI, 1 LIF, 1 ND2.*a\.czi, b\.ND2, c\.lif"):
+        assert [p.name for p in find_images([data])] == ["ok.tif"]
+    assert main([str(data), "-o", str(tmp_path / "o"), "-j", "1"]) == 0
+    assert "microqc: warning: skipped 3 file(s)" in capsys.readouterr().err
+    # Named directly, the file is reported as an error row instead.
+    df = run_qc([data / "a.czi", data / "ok.tif"], workers=1, thumbnails=False)
+    assert "CZI files are not supported" in df["error"].iloc[0] and df["error"].isna().tolist() == [False, True]
+
+
+def _write_ome(path, images):
+    with tifffile.TiffWriter(path, ome=True) as tw:
+        for im in images:
+            tw.write(im, photometric="minisblack", metadata={"axes": "CYX" if im.ndim == 3 else "YX"})
+
+
+@pytest.mark.parametrize("thumbnails", ["none", "flagged"])
+def test_every_ome_series_is_scored(tmp_path, capsys, thumbnails):
+    from microqc.flatfield import save_flatfields
+
+    imgs = [synth.fluorescence(100 + i, blur=4.0 if i == 5 else 0.0) for i in range(7)]
+    _write_ome(tmp_path / "fields.ome.tif", imgs)
+    _write(tmp_path, "single.tif", imgs[0])
+    df = run_qc([tmp_path], workers=1, thumbnails=thumbnails)
+    assert df["series"].tolist() == [0, 1, 2, 3, 4, 5, 6, 0] and df["error"].isna().all()
+    for i, im in enumerate(imgs):
+        np.testing.assert_array_equal(load_image(tmp_path / "fields.ome.tif", series=i), im)
+    blurred = df[df["flags"].str.contains("blur")]
+    assert blurred["series"].tolist() == [5]
+    flats = save_flatfields(df.drop(columns="_illum_coef"), tmp_path / "ff")
+    assert len(flats) == 1
+
+    assert main([str(tmp_path / "fields.ome.tif"), "-o", str(tmp_path / "o"), "-j", "1"]) == 0
+    assert pd.read_csv(tmp_path / "o" / "qc_scores.csv")["series"].tolist() == list(range(7))
+    assert "fields.ome.tif (series 5)" in capsys.readouterr().out
+
+
+def test_ome_series_with_channels_and_other_tiffs(tmp_path):
+    two = [np.stack([synth.fluorescence(i), synth.fluorescence(i + 50)]) for i in range(2)]
+    _write_ome(tmp_path / "two.ome.tif", two)
+    df = run_qc([tmp_path], channel="all", workers=1, thumbnails=False)
+    assert list(zip(df["series"], df["channel"])) == [(0, 0), (0, 1), (1, 0), (1, 1)] and df["error"].isna().all()
+
+    # Further series of a TIFF that is not OME (thumbnails, labels) are still not images to score.
+    with tifffile.TiffWriter(tmp_path / "plain.tif") as tw:
+        tw.write(synth.fluorescence(1), photometric="minisblack")
+        tw.write(np.zeros((20, 20), np.uint8), photometric="minisblack")
+    df = run_qc([tmp_path / "plain.tif"], workers=1, thumbnails=False)
+    assert len(df) == 1 and "series" not in df
+
+
+def test_multi_file_ome_set_is_scored_once(tmp_path):
+    imgs = [synth.fluorescence(i) for i in range(2)]
+    h, w = imgs[0].shape
+    uuids = [f"urn:uuid:00000000-0000-0000-0000-00000000000{i}" for i in range(2)]
+    images = "".join(
+        f'<Image ID="Image:{i}"><Pixels ID="Pixels:{i}" DimensionOrder="XYCZT" Type="uint16" SizeX="{w}" SizeY="{h}" '
+        f'SizeC="1" SizeZ="1" SizeT="1"><Channel ID="Channel:{i}:0" SamplesPerPixel="1"/>'
+        f'<TiffData IFD="0" PlaneCount="1"><UUID FileName="p{i}.ome.tif">{uuids[i]}</UUID></TiffData></Pixels></Image>'
+        for i in range(2)
+    )
+    for i, im in enumerate(imgs):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" '
+            f'UUID="{uuids[i]}">{images}</OME>'
+        )
+        tifffile.imwrite(tmp_path / f"p{i}.ome.tif", im, description=xml, metadata=None, photometric="minisblack")
+    with tifffile.TiffFile(tmp_path / "p0.ome.tif") as tf:
+        assert len(tf.series) == 2  # each file lists the whole set
+    df = run_qc([tmp_path], workers=1, thumbnails=False)
+    assert [(Path(p).name, s) for p, s in zip(df["path"], df["series"])] == [("p0.ome.tif", 0), ("p1.ome.tif", 1)]
+    np.testing.assert_array_equal(load_image(tmp_path / "p1.ome.tif", series=1), imgs[1])
 
 
 def test_folder_disambiguation_optional_groups_and_parse_well(tmp_path):

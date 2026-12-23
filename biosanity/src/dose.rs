@@ -114,7 +114,8 @@ pub struct Analysis {
     pub params: Option<P>,
     pub rmse: Option<f64>,
     pub r2: Option<f64>,
-    /// Observed area under the dose-response curve over the tested log-range (1 = no effect, 0 = full kill).
+    /// Observed area under the dose-response curve over the tested log-range (1 = no effect, 0 = full kill
+    /// or full inhibition, whichever way the input was scaled).
     pub auc: Option<f64>,
     pub reasons: Vec<(Sev, String)>,
     pub note: String,
@@ -556,7 +557,7 @@ pub fn analyze(conc: &[f64], resp: &[f64], cfg: &Cfg) -> Analysis {
     let has_zero = x.contains(&f64::NEG_INFINITY);
     let distinct = pos_distinct + usize::from(has_zero);
     let mut reasons: Vec<(Sev, String)> = vec![];
-    let auc = auc_observed(&x, resp);
+    let auc = auc_observed(&x, &y_work);
     let nfree = if cfg.fix_top.is_some() { 3 } else { 4 };
 
     if n <= nfree || pos_distinct < 3 || distinct < 4 {
@@ -1669,6 +1670,22 @@ mod tests {
         assert!(
             auc_observed(&c2.iter().map(|v| v.log10()).collect::<Vec<_>>(), &y2).unwrap() < 0.1
         );
+    }
+
+    #[test]
+    fn auc_means_the_same_for_viability_and_inhibition_input() {
+        let (c, v) = curve(&series(0.001, 10.0, 8), 0.0001, 1.0, 1.0, 0.0, 0.0);
+        let inhib: Vec<f64> = v.iter().map(|y| 1.0 - y).collect();
+        let cfg = |direction| Cfg {
+            direction,
+            boot: 0,
+            ..Default::default()
+        };
+        let a = analyze(&c, &v, &cfg(Direction::Viability)).auc.unwrap();
+        let b = analyze(&c, &inhib, &cfg(Direction::Inhibition))
+            .auc
+            .unwrap();
+        assert!(a < 0.1 && (a - b).abs() < 1e-12, "{a} vs {b}");
     }
 
     #[test]

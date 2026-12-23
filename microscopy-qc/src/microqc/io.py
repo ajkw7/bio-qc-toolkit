@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+from collections import Counter
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple, Union
 
@@ -9,22 +11,42 @@ import numpy as np
 
 IMAGE_EXTS = {".tif", ".tiff", ".stk", ".lsm", ".png", ".jpg", ".jpeg", ".bmp"}
 _TIFF_EXTS = {".tif", ".tiff", ".stk", ".lsm"}
+_VENDOR_EXTS = {".czi", ".nd2", ".lif"}  # microscope formats that microqc cannot read
 
 PathLike = Union[str, Path]
 
 
+class MicroQCWarning(UserWarning):
+    """Something in the input was left out or guessed."""
+
+
 def find_images(inputs: Iterable[PathLike], recursive: bool = True) -> List[Path]:
-    """Expand files and directories into a sorted, de-duplicated list of image paths."""
+    """Expand files and directories into a sorted, de-duplicated list of image paths.
+
+    CZI, ND2 and LIF files in a directory are left out with a ``MicroQCWarning``.
+    """
     found = []
+    skipped = set()
     for item in inputs:
         p = Path(item)
         if p.is_dir():
-            it = p.rglob("*") if recursive else p.glob("*")
-            found.extend(f for f in it if f.is_file() and f.suffix.lower() in IMAGE_EXTS)
+            files = [f for f in (p.rglob("*") if recursive else p.glob("*")) if f.is_file()]
+            found.extend(f for f in files if f.suffix.lower() in IMAGE_EXTS)
+            skipped.update(f.resolve() for f in files if f.suffix.lower() in _VENDOR_EXTS)
         elif p.is_file():
             found.append(p)
         else:
             raise FileNotFoundError(f"No such file or directory: {p}")
+    if skipped:
+        kinds = Counter(f.suffix[1:].upper() for f in skipped)
+        names = sorted(f.name for f in skipped)
+        warnings.warn(
+            f"skipped {len(skipped)} file(s) in formats microqc cannot read "
+            f"({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))}): {', '.join(names[:5])}"
+            f"{', ...' if len(names) > 5 else ''}; export them to OME-TIFF to include them",
+            MicroQCWarning,
+            stacklevel=2,
+        )
     seen = set()
     unique: List[Path] = []
     for p in sorted(found, key=lambda x: str(x.resolve())):
@@ -52,13 +74,37 @@ def _reduce_stack(arr: np.ndarray, stack: str, name: str) -> np.ndarray:
     )
 
 
-def _read_with_axes(path: Path) -> Tuple[np.ndarray, Optional[str]]:
+def list_series(path: PathLike) -> List[int]:
+    """Indices of the image series to score in ``path``: ``[0]``, or every series of an OME-TIFF.
+
+    The files of a multi-file OME-TIFF set each list the series of the whole set. Only the series that start
+    in ``path`` itself are returned then, so that a set is not scored once per file.
+    """
+    path = Path(path)
+    if path.suffix.lower() not in _TIFF_EXTS:
+        return [0]
+    import tifffile
+
+    with tifffile.TiffFile(path) as tf:
+        if not tf.is_ome or len(tf.series) < 2:
+            return [0]
+        own = []
+        for i, series in enumerate(tf.series):
+            first = next((page for page in series.pages if page is not None), None)
+            if first is not None and first.parent is tf:
+                own.append(i)
+    return own or [0]
+
+
+def _read_with_axes(path: Path, series_index: int = 0) -> Tuple[np.ndarray, Optional[str]]:
     """Read pixel array and optional axis string (e.g. 'ZCYX', 'YXS', 'CZYX')."""
+    if path.suffix.lower() in _VENDOR_EXTS:
+        raise ValueError(f"{path.name}: {path.suffix[1:].upper()} files are not supported; export to OME-TIFF")
     if path.suffix.lower() in _TIFF_EXTS:
         import tifffile
 
         with tifffile.TiffFile(path) as tf:
-            series = tf.series[0]
+            series = tf.series[series_index]
             axes = series.axes.upper() if getattr(series, "axes", None) else None
             arr = series.asarray()
             return arr, axes
@@ -99,17 +145,17 @@ def _infer_channel_axis_3d(shape: Tuple[int, ...]) -> Optional[int]:
     return None
 
 
-def get_channel_count(path: PathLike, rgb_any_dtype: bool = False) -> int:
+def get_channel_count(path: PathLike, rgb_any_dtype: bool = False, series: int = 0) -> int:
     """Return number of selectable channels for ``path`` (1 for plain 2-D or RGB images)."""
     path = Path(path)
     if path.suffix.lower() in _TIFF_EXTS:
         import tifffile
 
         with tifffile.TiffFile(path) as tf:
-            series = tf.series[0]
-            shape = series.shape
-            axes = series.axes.upper() if getattr(series, "axes", None) else None
-            dtype = np.dtype(series.dtype)
+            tiff_series = tf.series[series]
+            shape = tiff_series.shape
+            axes = tiff_series.axes.upper() if getattr(tiff_series, "axes", None) else None
+            dtype = np.dtype(tiff_series.dtype)
     else:
         from skimage import io as skio
 
@@ -160,7 +206,11 @@ def _collapse_remaining_axes(arr: np.ndarray, axes: str, stack: str, name: str) 
 
 
 def load_image(
-    path: PathLike, channel: Optional[int] = None, stack: str = "error", rgb_any_dtype: bool = False
+    path: PathLike,
+    channel: Optional[int] = None,
+    stack: str = "error",
+    rgb_any_dtype: bool = False,
+    series: int = 0,
 ) -> np.ndarray:
     """Load an image as a 2-D (grayscale) or 3-D (H, W, 3) array in its native dtype.
 
@@ -175,11 +225,13 @@ def load_image(
     or float, or when ``rgb_any_dtype`` is true (the pipeline sets it for brightfield).
     A 16-bit 3-channel fluorescence file therefore needs an explicit ``channel`` instead of
     being silently averaged as if it were colour.
+
+    ``series`` picks one image series of a TIFF that holds several (see ``list_series``).
     """
     if stack not in STACK_MODES:
         raise ValueError(f"stack must be one of {STACK_MODES}, got {stack!r}")
     path = Path(path)
-    arr, axes = _read_with_axes(path)
+    arr, axes = _read_with_axes(path, series)
     orig_shape = arr.shape
     name = path.name
     arr, axes = _squeeze_with_axes(arr, axes, keep_channel=(channel is not None))
@@ -254,12 +306,54 @@ def load_image(
     )
 
 
-def to_float(arr: np.ndarray, bit_depth: Optional[int] = None) -> np.ndarray:
+def float_scale(peak: float) -> float:
+    """Full-scale value of float images whose brightest pixel is ``peak``: 1, 255 or 65535."""
+    if peak > 255.0:
+        return 65535.0
+    return 255.0 if peak > 1.5 else 1.0
+
+
+def is_float_image(path: PathLike, series: int = 0) -> bool:
+    """Whether the file holds float pixels. False if it cannot be read."""
+    path = Path(path)
+    if path.suffix.lower() not in _TIFF_EXTS:  # the other supported formats hold integers
+        return False
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(path) as tf:
+            return not np.issubdtype(np.dtype(tf.series[series].dtype), np.integer)
+    except Exception:  # noqa: BLE001 - analyze_image reports the read error
+        return False
+
+
+def float_peak(
+    path: PathLike,
+    channel: Optional[int] = None,
+    stack: str = "error",
+    rgb_any_dtype: bool = False,
+    series: int = 0,
+) -> Optional[float]:
+    """Largest finite pixel of a float image, or None if it is an integer image or cannot be read."""
+    if not is_float_image(path, series):
+        return None
+    try:
+        arr = load_image(path, channel=channel, stack=stack, rgb_any_dtype=rgb_any_dtype, series=series)
+    except Exception:  # noqa: BLE001 - analyze_image reports the read error
+        return None
+    arr = arr[np.isfinite(arr)]
+    return float(arr.max()) if arr.size else None
+
+
+def to_float(arr: np.ndarray, bit_depth: Optional[int] = None, scale: Optional[float] = None) -> np.ndarray:
     """Convert to float32 on a 0-1 scale using the dtype's range (or explicit ``bit_depth``).
 
     Absolute intensities are preserved (no per-image rescaling) so that staining
     intensity can be compared across images. Unnormalized float TIFFs (> 1.5) are
     scaled by 255 or 65535 depending on their range; NaN/Inf are replaced with 0.
+    The range of one image is a guess: a dim and a bright image of one series can get
+    different scales. Pass ``scale`` (from ``float_scale`` of the group's peak) to
+    keep a set of float images comparable. It is ignored for integer images.
     """
     if bit_depth is not None:
         if bit_depth <= 0:
@@ -270,9 +364,6 @@ def to_float(arr: np.ndarray, bit_depth: Optional[int] = None) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.integer):
         return arr.astype(np.float32) / float(np.iinfo(arr.dtype).max)
     out = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mx = float(out.max()) if out.size else 0.0
-    if mx > 255.0:
-        out = out / 65535.0
-    elif mx > 1.5:
-        out = out / 255.0
-    return out
+    if scale is None:
+        scale = float_scale(float(out.max()) if out.size else 0.0)
+    return out / scale if scale != 1.0 else out

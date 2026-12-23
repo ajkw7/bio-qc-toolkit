@@ -42,16 +42,14 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: geo-repro-checker/pyproject.toml
-      - run: pip install -e ".[dev,notebook]"
-      - run: ruff check .
-      - run: pytest -q
+      - run: uv sync --locked --extra notebook
+      - run: uv run ruff check .
+      - run: uv run pytest -q
       - name: Notebook runs end to end
-        run: jupyter nbconvert --to notebook --execute notebooks/walkthrough.ipynb --output /tmp/executed.ipynb
+        run: uv run jupyter nbconvert --to notebook --execute notebooks/walkthrough.ipynb --output /tmp/executed.ipynb
 
   microscopy-qc:
     name: microscopy-qc (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -77,14 +75,12 @@ jobs:
             python: "3.12"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: microscopy-qc/pyproject.toml
-      - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: pytest -q
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run pytest -q
 
   platelint:
     name: platelint (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -110,16 +106,14 @@ jobs:
             python: "3.12"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: platelint/pyproject.toml
-      - run: pip install -e ".[dev,excel]"
-      - run: pytest -q
+      - run: uv sync --locked --extra excel
+      - run: uv run pytest -q
       - name: CLI demo smoke test
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: platelint demo --out "$RUNNER_TEMP/platelint-demo"
+        run: uv run platelint demo --out "$RUNNER_TEMP/platelint-demo"
 
   signal-quality-auditor:
     name: signal-quality-auditor (Python ${{ matrix.python }})
@@ -133,16 +127,14 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: signal-quality-auditor/pyproject.toml
-      - run: pip install -e ".[all]"
-      - run: ruff check .
-      - run: pytest
+      - run: uv sync --locked --extra physionet
+      - run: uv run ruff check .
+      - run: uv run pytest
       - name: Offline end-to-end validation
-        run: python -m sqa validate --selftest --duration 150 --bidmc-records 3 --out "$RUNNER_TEMP/val"
+        run: uv run python -m sqa validate --selftest --duration 150 --bidmc-records 3 --out "$RUNNER_TEMP/val"
 
   signal-quality-auditor-gui:
     name: signal-quality-auditor GUI (Rust)

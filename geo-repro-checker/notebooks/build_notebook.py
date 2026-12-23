@@ -1,4 +1,4 @@
-"""Builds notebooks/walkthrough.ipynb. Run:  python notebooks/build_notebook.py  (then execute it)."""
+"""Builds notebooks/walkthrough.ipynb. Run:  uv run notebooks/build_notebook.py  (then execute it)."""
 from pathlib import Path
 
 import nbformat as nbf
