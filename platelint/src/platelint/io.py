@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from pathlib import Path
 
 import numpy as np
@@ -62,8 +63,11 @@ def _read_table(src) -> pd.DataFrame:
         try:
             return pd.read_excel(src)
         except ImportError as exc:
-            raise ImportError("Reading Excel files requires openpyxl: pip install 'platelint[excel]'") from exc
-    return pd.read_csv(src, sep=None, engine="python")
+            raise ImportError("Reading Excel files requires openpyxl: uv sync --extra excel, or uv pip install 'platelint[excel]'") from exc
+    d = pd.read_csv(src, sep=None, engine="python")
+    if not isinstance(d.index, pd.RangeIndex):  # pandas shifts the columns when rows are longer than the header
+        raise ValueError(f"{src}: rows have more cells than the header; decimal commas need a semicolon or tab separator, or quotes")
+    return d
 
 
 def _detect_delimiter(text: str) -> str:
@@ -79,6 +83,45 @@ def _read_text(src) -> str:
     if isinstance(src, (str, Path)) and "\n" not in str(src):
         return Path(src).read_text(encoding="utf-8-sig")
     return str(src)
+
+
+_MISSING = {"", "na", "nan", "n/a", "#n/a", "null", "none", "empty", ".", "-", "--"}
+_DOT_THOUSANDS = re.compile(r"[-+]?\d{1,3}(?:\.\d{3})+,\d+")
+_DECIMAL_COMMA = re.compile(r"[-+]?\d*,\d+(?:e[-+]?\d+)?", re.I)
+_THOUSANDS = re.compile(r"[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d*)?")
+
+
+def _to_numbers(cells: pd.Series, semicolon: bool = False) -> tuple[pd.Series, pd.Series]:
+    """Read cells as numbers. Returns (values, unread), where `unread` holds the text of cells that are
+    neither a number nor blank, such as the 'OVER' a reader writes for a saturated well.
+
+    '0,512' is a decimal comma and '12,345,678' has thousands separators. '1,234' alone can be either: it is
+    a decimal comma in a semicolon-separated file or next to a clear one, and an error otherwise.
+    """
+    if pd.api.types.is_numeric_dtype(cells):
+        return cells.astype(float), pd.Series(None, index=cells.index, dtype=object)
+    text = cells.map(lambda v: "" if pd.isna(v) else str(v).strip())
+    comma = text[text.str.contains(",", regex=False)]
+    decimal = comma.map(lambda t: bool(_DECIMAL_COMMA.fullmatch(t) or _DOT_THOUSANDS.fullmatch(t))).astype(bool)
+    thousands = comma.map(lambda t: bool(_THOUSANDS.fullmatch(t))).astype(bool)
+    only_decimal, only_thousands = comma[decimal & ~thousands], comma[thousands & ~decimal]
+    if len(only_decimal) and len(only_thousands):
+        raise ValueError(f"cannot tell decimal commas from thousands separators: {only_decimal.iloc[0]!r} and {only_thousands.iloc[0]!r}")
+    if len(only_decimal) or (semicolon and decimal.any() and not len(only_thousands)):
+        plain = text.str.fullmatch(r"[-+]?\d*\.\d+")
+        if plain.any():
+            raise ValueError(f"values mix decimal commas and decimal points: {comma[decimal].iloc[0]!r} and {text[plain].iloc[0]!r}")
+        fixed = comma[decimal].str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+    elif len(only_thousands):
+        fixed = comma[thousands].str.replace(",", "", regex=False)
+    elif (decimal & thousands).any():
+        raise ValueError(f"{comma[decimal & thousands].iloc[0]!r} could be a decimal comma or a thousands separator; "
+                         "export the values with a decimal point and no thousands separator")
+    else:
+        fixed = comma.iloc[0:0]
+    values = pd.to_numeric(text.where(~text.index.isin(fixed.index), fixed.reindex(text.index)), errors="coerce").astype(float)
+    unread = cells.astype(object).where(values.isna() & ~text.str.lower().isin(_MISSING), None)
+    return values, unread
 
 
 def _parse_row_col(df: pd.DataFrame, one_based: bool | None = None) -> tuple[pd.Series, pd.Series]:
@@ -114,9 +157,9 @@ def read_matrix(src, value_name: str = "value", plate_id: str | None = None) -> 
         try:
             raw_df = pd.read_excel(src, header=None, dtype=str).fillna("")
         except ImportError as exc:
-            raise ImportError("Reading Excel files requires openpyxl: pip install 'platelint[excel]'") from exc
+            raise ImportError("Reading Excel files requires openpyxl: uv sync --extra excel, or uv pip install 'platelint[excel]'") from exc
         rows = [[str(v) for v in row] for row in raw_df.values.tolist()]
-        base = Path(src).stem
+        base, sep = Path(src).stem, None
     else:
         text = _read_text(src)
         sep = _detect_delimiter(text)
@@ -158,20 +201,19 @@ def read_matrix(src, value_name: str = "value", plate_id: str | None = None) -> 
             if not lab.isalpha():
                 continue
             r = letters_to_row(lab)
+            extra = [c for c in line[len(header):] if c]
+            if len(extra) > 1:  # one is common: the wavelength or a repeated row letter
+                raise ValueError(f"row {lab} has {len(extra)} more cells than the header; "
+                                 "decimal commas need a semicolon or tab separator, or quotes")
             for idx, c_idx in col_map:
                 if idx >= len(line):
                     continue
-                val = line[idx]
-                try:
-                    v = float(val)
-                except ValueError:
-                    v = np.nan
-                records.append((r, c_idx, v))
+                records.append((r, c_idx, line[idx]))
         d = pd.DataFrame(records, columns=["row", "col", value_name])
         d.insert(0, "plate_id", plate_id or (t if len(blocks) == 1 else f"{t}_{k + 1}"))
         frames.append(d)
     out = pd.concat(frames, ignore_index=True)
-    return finalise(out, value_name)
+    return finalise(out, value_name, semicolon=sep == ";")
 
 
 def read_tidy(src, value_col: str = "value", well_col: str | None = None,
@@ -182,6 +224,7 @@ def read_tidy(src, value_col: str = "value", well_col: str | None = None,
     Optional columns: plate_id, condition, role (sample/neg/pos/blank), anything else is kept.
     """
     d = _read_table(src)
+    semicolon = isinstance(src, (str, Path)) and not _is_excel_path(src) and _detect_delimiter(_read_text(src)) == ";"
     d = d.rename(columns={v: k for k, v in rename.items()})
     low = {c.lower(): c for c in d.columns}
     if value_col not in d.columns and value_col.lower() in low:
@@ -207,24 +250,79 @@ def read_tidy(src, value_col: str = "value", well_col: str | None = None,
         d["row"], d["col"] = _parse_row_col(d, one_based=one_based)
     else:
         raise ValueError("need a well column (A01) or row and col columns")
-    return finalise(d, "value")
+    return finalise(d, "value", semicolon=semicolon)
 
 
-def finalise(d: pd.DataFrame, value_name: str = "value") -> pd.DataFrame:
+def finalise(d: pd.DataFrame, value_name: str = "value", semicolon: bool = False) -> pd.DataFrame:
+    """Make `value` numeric. An `unread` column with the original text is added if any cell was not a number."""
     if value_name != "value":
         d = d.rename(columns={value_name: "value"})
     d = d.copy()
-    d["value"] = pd.to_numeric(d["value"], errors="coerce")
-    return d.reset_index(drop=True)
+    d = d.reset_index(drop=True)
+    d["value"], unread = _to_numbers(d["value"], semicolon)
+    if unread.notna().any():
+        d["unread"] = unread
+    return d
+
+
+def unreadable_wells(df: pd.DataFrame) -> dict[str, str]:
+    """Plates with cells that hold text instead of a number -> e.g. "3 (OVER x2, ERR x1)"."""
+    out = {}
+    if "unread" in df.columns:
+        for pid, text in df.groupby("plate_id", sort=False)["unread"]:
+            counts = text.dropna().astype(str).value_counts()
+            if len(counts):
+                out[str(pid)] = f"{counts.sum()} ({', '.join(f'{t} x{n}' for t, n in counts.head(5).items())})"
+    return out
+
+
+def _plate_keys(ids: pd.Series) -> pd.Series:
+    """Plate ids as text, so that 1, 1.0 (a column with blanks) and '1' are the same plate."""
+    def key(v):
+        if pd.isna(v):
+            return None
+        return str(int(v)) if isinstance(v, (float, np.floating)) and float(v).is_integer() else str(v).strip()
+    return ids.astype(object).map(key)
+
+
+def _some(names) -> str:
+    names = sorted(str(n) for n in names)
+    return ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+
+
+def _layout_plates(data: pd.DataFrame, lay: pd.DataFrame, plate_col: str | None) -> tuple[pd.Series, pd.Series] | None:
+    """Plate keys of (data, layout) if the layout is given per plate, or None if one layout serves every plate."""
+    if plate_col is not None and plate_col not in lay.columns:
+        raise ValueError(f"layout plate column {plate_col!r} not found; columns are {list(lay.columns)}")
+    if plate_col is None:
+        low = {str(c).lower(): c for c in lay.columns}
+        plate_col = next((low[k] for k in ("plate_id", "plate") if k in low), None)
+        if plate_col is None:
+            return None
+    lay_ids = _plate_keys(lay[plate_col])
+    data_ids = _plate_keys(data["plate_id"]) if "plate_id" in data.columns else pd.Series(None, index=data.index, dtype=object)
+    in_data, in_lay = set(data_ids.dropna()), set(lay_ids.dropna())
+    if len(in_lay) <= 1 and not in_data & in_lay:  # a label on a single layout, not a key into several
+        return None
+    if lay_ids.isna().any():
+        raise ValueError(f"layout has rows without a plate id in column {plate_col!r}")
+    missing = in_data - in_lay
+    if missing or data_ids.isna().any():
+        raise ValueError(f"layout column {plate_col!r} has no wells for plate(s) {_some(missing) or '(no plate_id)'}; "
+                         f"it describes {_some(in_lay)}. Plate ids must match, or remove the column to use one layout "
+                         "for every plate")
+    return data_ids, lay_ids
 
 
 def merge_layout(data: pd.DataFrame, layout: pd.DataFrame | str | Path,
                  condition_cols: list[str] | None = None, role_col: str | None = None,
-                 one_based: bool | None = None) -> pd.DataFrame:
+                 one_based: bool | None = None, plate_col: str | None = None) -> pd.DataFrame:
     """Attach layout metadata (condition / role per well) to measured data.
 
     `layout` may be a tidy table with row+col or well, e.g. the 'metafile' files of the bioassays package.
     `condition_cols` are joined with '|' to form the condition label; `role_col` is renamed to `role`.
+    With a plate column (`plate_col`, or one called plate_id or plate) each plate gets the layout listed under its own
+    plate_id; without one, the same layout is used for every plate.
     """
     lay = _read_table(layout)
     low = {c.lower(): c for c in lay.columns}
@@ -237,6 +335,7 @@ def merge_layout(data: pd.DataFrame, layout: pd.DataFrame | str | Path,
         lay["row"], lay["col"] = _parse_row_col(lay, one_based=one_based)
     else:
         raise ValueError("layout needs a well column (A01) or row and col columns")
+    plates = _layout_plates(data, lay, plate_col)
     keep = ["row", "col"]
     if condition_cols:
         lay["condition"] = lay[condition_cols].astype(str).agg("|".join, axis=1)
@@ -245,7 +344,18 @@ def merge_layout(data: pd.DataFrame, layout: pd.DataFrame | str | Path,
         lay = lay.rename(columns={role_col: "role"})
         keep.append("role")
     lay = lay[keep]
-    return data.drop(columns=[c for c in keep[2:] if c in data.columns]).merge(lay, on=["row", "col"], how="left")
+    data = data.drop(columns=[c for c in keep[2:] if c in data.columns])
+    on = ["row", "col"]
+    if plates is not None:
+        data, lay = data.assign(_plate=plates[0]), lay.assign(_plate=plates[1])
+        on = ["_plate", *on]
+    lay = lay.drop_duplicates()
+    dups = lay.duplicated(subset=on, keep=False)
+    if dups.any():
+        wells = _some({well_name(int(r), int(c)) for r, c in lay.loc[dups, ["row", "col"]].to_numpy()})
+        raise ValueError(f"layout describes the same well more than once: {wells}. A layout for several plates needs a "
+                         "plate_id column, or name its plate column (plate_col, --layout-plate-col)")
+    return data.merge(lay, on=on, how="left").drop(columns="_plate", errors="ignore")
 
 
 def prepare(df: pd.DataFrame, size: int | None = None) -> dict[str, tuple[pd.DataFrame, PlateFormat]]:
@@ -270,5 +380,6 @@ def prepare(df: pd.DataFrame, size: int | None = None) -> dict[str, tuple[pd.Dat
         vals = pd.to_numeric(g["value"], errors="coerce")
         g = g.loc[np.isfinite(vals)].copy()
         g["value"] = vals.loc[g.index]
+        g = g.drop(columns="unread", errors="ignore")
         out[str(pid)] = (annotate(g, fmt).reset_index(drop=True), fmt)
     return out

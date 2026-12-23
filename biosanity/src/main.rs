@@ -178,6 +178,24 @@ enum Cmd {
         /// Gene-centred correlation above which two samples count as near-duplicates
         #[arg(long, default_value_t = 0.995, value_parser = unit_interval)]
         dup_r: f64,
+        /// Optional multi-sample VCF (.vcf or .vcf.gz) for genotyping swap/contamination evidence
+        #[arg(long)]
+        vcf: Option<String>,
+        /// Optional variant x sample B-allele frequency table (TSV/CSV) for genotyping checks
+        #[arg(long)]
+        baf: Option<String>,
+        /// Minimum sequencing depth (DP/AD) per VCF genotype call
+        #[arg(long, default_value_t = 10)]
+        geno_min_dp: usize,
+        /// Minimum shared called sites, not counting those 0/0 in both samples, to compare a pair
+        #[arg(long, default_value_t = 20)]
+        geno_min_sites: usize,
+        /// Minimum median depth at a sample's informative sites to check it for contamination
+        #[arg(long, default_value_t = 30)]
+        geno_min_contam_dp: usize,
+        /// Genotype concordance threshold for matching individuals
+        #[arg(long, default_value_t = 0.85, value_parser = unit_interval)]
+        geno_concordance: f64,
         #[arg(long)]
         html: Option<String>,
         #[arg(long)]
@@ -398,6 +416,12 @@ fn run_cli() -> Result<u8> {
             input_scale,
             knn_frac,
             dup_r,
+            vcf,
+            baf,
+            geno_min_dp,
+            geno_min_sites,
+            geno_min_contam_dp,
+            geno_concordance,
             html,
             json,
             fail_on,
@@ -416,6 +440,14 @@ fn run_cli() -> Result<u8> {
                 input_scale: input_scale.as_str().to_string(),
                 knn_frac,
                 dup_r,
+                geno: biosanity::geno::GenoOpts {
+                    vcf,
+                    baf,
+                    min_dp: geno_min_dp,
+                    min_sites: geno_min_sites,
+                    min_contam_dp: geno_min_contam_dp,
+                    concordance_thr: geno_concordance,
+                },
                 html,
                 json,
                 quiet,

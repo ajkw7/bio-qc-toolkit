@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union
@@ -13,7 +14,7 @@ import pandas as pd
 
 from . import __version__
 from .flatfield import save_flatfields
-from .io import STACK_MODES
+from .io import STACK_MODES, MicroQCWarning
 from .pipeline import run_qc
 from .report import write_csv, write_html
 from .scoring import ScoringConfig, fit_reference, load_reference, save_reference
@@ -104,6 +105,21 @@ def _build_config(args: argparse.Namespace) -> ScoringConfig:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    with warnings.catch_warnings():
+        warnings.simplefilter("always", MicroQCWarning)
+        show = warnings.showwarning
+
+        def show_plain(message, category, *rest, **kw):
+            if issubclass(category, MicroQCWarning):
+                print(f"microqc: warning: {message}", file=sys.stderr)
+            else:
+                show(message, category, *rest, **kw)
+
+        warnings.showwarning = show_plain
+        return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         cfg = _build_config(args)
         ref = load_reference(args.reference) if args.reference else None
@@ -179,7 +195,8 @@ def main(argv=None) -> int:
     print(f"{len(df)} images, {n_flag} flagged, {n_err} unreadable")
     for _, r in df[df["flagged"]].sort_values("overall_score", na_position="first").head(10).iterrows():
         sc = "  n/a" if pd.isna(r["overall_score"]) else f"{r['overall_score']:5.1f}"
-        print(f"  {sc}  {Path(r['path']).name}  [{r['flags']}]")
+        series = f" (series {int(r['series'])})" if "series" in df.columns else ""
+        print(f"  {sc}  {Path(r['path']).name}{series}  [{r['flags']}]")
     if n_err:
         first = df[df["error"].notna()].iloc[0]
         print(f"  first error: {Path(first['path']).name}: {first['error']}")

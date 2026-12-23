@@ -188,7 +188,11 @@ def _group_feature_stats(g: pd.DataFrame, cfg: ScoringConfig) -> Dict[str, Dict[
 
 
 def fit_reference(df: pd.DataFrame, config: Optional[ScoringConfig] = None) -> Dict[str, object]:
-    """Compute per-group (and overall) median/MAD reference statistics from a scored table."""
+    """Compute per-group (and overall) median/MAD reference statistics from a scored table.
+
+    ``float_scales`` holds the full-scale value each group's float images were divided by (None if it has none),
+    so that a later run can use the same one. It is left out if the table does not carry that information.
+    """
     cfg = config or ScoringConfig()
     good = df[df["error"].isna()] if "error" in df.columns else df
     groups: Dict[str, Dict[str, Dict[str, float]]] = {}
@@ -198,7 +202,25 @@ def fit_reference(df: pd.DataFrame, config: Optional[ScoringConfig] = None) -> D
             if st:
                 groups[str(name)] = st
     overall = _group_feature_stats(good, cfg)
-    return {"version": 1, "groups": groups, "overall": overall}
+    ref: Dict[str, object] = {"version": 1, "groups": groups, "overall": overall}
+    if "_float_scale" in good.columns:
+        by_group = good.groupby("group", sort=False) if "group" in good.columns else []
+        ref["float_scales"] = {str(name): _common_scale(g["_float_scale"]) for name, g in by_group}
+        ref["overall_float_scale"] = _common_scale(good["_float_scale"])
+    return ref
+
+
+def _common_scale(scales: pd.Series) -> Optional[float]:
+    """The one float scale in use, or None if there is none or more than one."""
+    used = scales.dropna().unique()
+    return float(used[0]) if len(used) == 1 else None
+
+
+def reference_float_scale(reference: Dict[str, object], group_name: str) -> Optional[float]:
+    """Float scale behind the statistics that ``group_name`` is scored against, or None if it is not known."""
+    if group_name in reference.get("groups", {}):
+        return reference.get("float_scales", {}).get(group_name)
+    return reference.get("overall_float_scale")
 
 
 def save_reference(ref: Dict[str, object], path: PathLike) -> None:

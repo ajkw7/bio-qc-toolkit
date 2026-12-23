@@ -1,8 +1,8 @@
 """Compare this package's moderated t-test with R limma on simulated data.
 
-NOT RUN in the environment where this package was written (no R there). Run it where R and limma exist:
+Agrees to about 1e-13 with limma under R 4.5.3. Needs R with limma:
 
-    python validation/compare_with_limma.py
+    uv run validation/compare_with_limma.py
 
 It simulates a paired experiment with a covariate, fits the same model in R (lmFit + eBayes, non-robust,
 no trend) and with repro_checker.stats.linear_model_fit(moderated=True), then compares logFC, t and p.

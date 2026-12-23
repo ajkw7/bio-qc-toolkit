@@ -30,6 +30,8 @@ def _print_summary(name, s):
     if "accelerometer" in s:
         a = s["accelerometer"]
         print(f"  accelerometer active {a['active_fraction']:.1%}")
+    for w in s.get("warnings", []):
+        print(f"  WARNING: {w}")
 
 
 def main(argv=None):
@@ -106,7 +108,7 @@ def main(argv=None):
         print("\n" + "  ".join(f"{v}: {n}" for v, n in df["verdict"].value_counts().items()))
         if args.out:
             df.to_csv(args.out, index=False)
-        return 0
+        return 2 if df["verdict"].isin(["FAIL", "ERROR"]).any() else 0
 
     if args.cmd == "tune":
         from .tune import synthetic_cases, tune

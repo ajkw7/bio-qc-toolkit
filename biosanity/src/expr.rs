@@ -42,6 +42,8 @@ pub struct Opts {
     pub knn_frac: f64,
     /// Gene-centred correlation above which two samples are called near-duplicates.
     pub dup_r: f64,
+    /// Optional multi-sample VCF or BAF table for genotyping swap/duplicate/contamination checks.
+    pub geno: crate::geno::GenoOpts,
     pub html: Option<String>,
     pub json: Option<String>,
     pub quiet: bool,
@@ -63,6 +65,7 @@ impl Opts {
             input_scale: "auto".into(),
             knn_frac: 0.8,
             dup_r: 0.995,
+            geno: crate::geno::GenoOpts::default(),
             html: None,
             json: None,
             quiet: false,
@@ -136,16 +139,105 @@ fn apply_gene_map(m: &mut Matrix, path: &str) -> Result<usize> {
 struct Matrix {
     genes: Vec<String>,
     samples: Vec<String>,
-    data: Vec<Vec<f64>>, // gene x sample
+    data: Vec<Vec<f64>>, // gene x sample, NaN where the value is missing
 }
 
-fn load_matrix(path: &str) -> Result<(Matrix, usize)> {
-    let (mut header, rows) = read_table(path)?;
+/// Annotation columns written next to the samples by featureCounts, GCT files and biomaRt joins.
+const ANNOTATION_COLUMNS: &[&str] = &[
+    "chr",
+    "chrom",
+    "chromosome",
+    "seqname",
+    "description",
+    "length",
+    "gene_length",
+    "effective_length",
+    "symbol",
+    "gene_symbol",
+    "gene_name",
+    "gene_id",
+    "gene_type",
+    "gene_biotype",
+    "biotype",
+    "entrezid",
+    "entrez_id",
+    "entrezgene",
+    "entrezgene_id",
+];
+
+fn is_missing(cell: &str) -> bool {
+    matches!(
+        cell.to_ascii_lowercase().as_str(),
+        "" | "na" | "nan" | "n/a" | "null" | "none" | "." | "-"
+    )
+}
+
+/// A GCT file opens with `#1.2` (or `#1.3`) and a line of dimensions, neither of which is a table row.
+/// Returns the table text and the number of sample-metadata rows below its header.
+fn strip_gct(text: &str) -> (&str, usize) {
+    let mut parts = text.trim_start_matches('\u{feff}').splitn(3, '\n');
+    let (Some(version), Some(dims), Some(body)) = (parts.next(), parts.next(), parts.next()) else {
+        return (text, 0);
+    };
+    match version.trim() {
+        "#1.2" => (body, 0),
+        "#1.3" => (
+            body,
+            dims.split_whitespace()
+                .nth(3)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        ),
+        _ => (text, 0),
+    }
+}
+
+struct LoadNotes {
+    /// Cells with no usable number, kept as NaN.
+    missing: usize,
+    /// Columns skipped because of their name.
+    annotation: Vec<String>,
+    /// Columns skipped because they hold text.
+    text: Vec<String>,
+}
+
+fn load_matrix(path: &str) -> Result<(Matrix, LoadNotes)> {
+    let raw = read_text(path)?;
+    let (body, meta_rows) = strip_gct(&raw);
+    let (mut header, mut rows) = parse_table(body)?;
+    rows.drain(..meta_rows.min(rows.len()));
     let w = rows.first().map(|r| r.len()).unwrap_or(0);
     if w == header.len() + 1 {
         header.insert(0, String::new()); // R-style header without corner cell
     }
-    let samples: Vec<String> = header[1..].to_vec();
+    // "Start"/"End" are plausible sample names, so they only count as positions beside a chromosome.
+    let lower: Vec<String> = header.iter().map(|h| h.to_lowercase()).collect();
+    let has_chr = lower[1..]
+        .iter()
+        .any(|h| ["chr", "chrom", "chromosome", "seqname"].contains(&h.as_str()));
+    let (mut annotation, mut text, mut keep) = (vec![], vec![], vec![]);
+    for (c, name) in lower.iter().enumerate().skip(1) {
+        if ANNOTATION_COLUMNS.contains(&name.as_str())
+            || (has_chr && ["start", "end", "strand"].contains(&name.as_str()))
+        {
+            annotation.push(header[c].clone());
+            continue;
+        }
+        let (mut numbers, mut words) = (0usize, 0usize);
+        for cell in rows.iter().filter_map(|r| r.get(c)) {
+            if cell.parse::<f64>().is_ok_and(f64::is_finite) {
+                numbers += 1;
+            } else if !is_missing(cell) {
+                words += 1;
+            }
+        }
+        if words > numbers {
+            text.push(header[c].clone());
+        } else {
+            keep.push(c);
+        }
+    }
+    let samples: Vec<String> = keep.iter().map(|&c| header[c].clone()).collect();
     let mut genes = vec![];
     let mut data = vec![];
     let mut bad_cells = 0usize;
@@ -154,20 +246,16 @@ fn load_matrix(path: &str) -> Result<(Matrix, usize)> {
             continue;
         }
         genes.push(r[0].clone());
-        let mut v: Vec<f64> = r[1..]
+        let v: Vec<f64> = keep
             .iter()
-            .map(|s| match s.parse::<f64>() {
-                Ok(x) if x.is_finite() => x,
+            .map(|&c| match r.get(c).map(|s| s.parse::<f64>()) {
+                Some(Ok(x)) if x.is_finite() => x,
                 _ => {
                     bad_cells += 1;
-                    0.0
+                    f64::NAN
                 }
             })
             .collect();
-        if v.len() < samples.len() {
-            bad_cells += samples.len() - v.len();
-        }
-        v.resize(samples.len(), 0.0);
         data.push(v);
     }
     if samples.len() < 4 {
@@ -179,7 +267,11 @@ fn load_matrix(path: &str) -> Result<(Matrix, usize)> {
             samples,
             data,
         },
-        bad_cells,
+        LoadNotes {
+            missing: bad_cells,
+            annotation,
+            text,
+        },
     ))
 }
 
@@ -190,7 +282,7 @@ fn to_log(m: &mut Matrix, input_scale: &str) -> (String, bool) {
     let mut mx = f64::MIN;
     let mut mn = f64::MAX;
     for row in &m.data {
-        for &v in row.iter().step_by(3) {
+        for &v in row.iter().step_by(3).filter(|v| v.is_finite()) {
             vals += 1;
             if (v - v.round()).abs() < 1e-9 {
                 ints += 1;
@@ -201,7 +293,10 @@ fn to_log(m: &mut Matrix, input_scale: &str) -> (String, bool) {
     }
     let ns = m.samples.len();
     let libs: Vec<f64> = (0..ns)
-        .map(|j| m.data.iter().map(|r| r[j]).sum::<f64>().max(1.0))
+        .map(|j| {
+            let lib: f64 = m.data.iter().map(|r| r[j]).filter(|v| v.is_finite()).sum();
+            lib.max(1.0)
+        })
         .collect();
     let med_lib = median(&libs);
     let min_lib = libs.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -253,6 +348,34 @@ fn to_log(m: &mut Matrix, input_scale: &str) -> (String, bool) {
         }
         _ => ("input assumed already log-scale".into(), mn < 0.0),
     }
+}
+
+/// Replace missing values by the gene's mean over the samples that have one, so they pull a sample
+/// neither up nor down, and drop genes with no value at all. Call on the log scale.
+/// Returns which cells were filled (gene x sample).
+fn fill_missing(m: &mut Matrix) -> Vec<Vec<bool>> {
+    let has_value: Vec<bool> = m
+        .data
+        .iter()
+        .map(|r| r.iter().any(|v| !v.is_nan()))
+        .collect();
+    let mut it = has_value.iter();
+    m.genes.retain(|_| *it.next().unwrap());
+    m.data.retain(|r| r.iter().any(|v| !v.is_nan()));
+    m.data
+        .iter_mut()
+        .map(|row| {
+            let missing: Vec<bool> = row.iter().map(|v| v.is_nan()).collect();
+            if missing.contains(&true) {
+                let seen: Vec<f64> = row.iter().copied().filter(|v| !v.is_nan()).collect();
+                let mu = mean(&seen);
+                for v in row.iter_mut().filter(|v| v.is_nan()) {
+                    *v = mu;
+                }
+            }
+            missing
+        })
+        .collect()
 }
 
 fn marker_rows(m: &Matrix, syms: &[&str], ens: &[&str]) -> Vec<usize> {
@@ -351,10 +474,23 @@ fn duplicate_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Option<String> {
 pub fn analyze(o: &Opts) -> Result<Report> {
     let mut notes: Vec<String> = vec![];
     let mut warnings: Vec<String> = vec![];
-    let (mut m, bad_cells) = load_matrix(&o.matrix)?;
-    if bad_cells > 0 {
+    let (mut m, loaded) = load_matrix(&o.matrix)?;
+    if loaded.missing > 0 {
         warnings.push(format!(
-            "warning: {bad_cells} non-numeric/NA matrix cell(s) coerced to 0.0"
+            "warning: {} non-numeric/NA matrix cell(s) treated as missing, not as 0",
+            loaded.missing
+        ));
+    }
+    if !loaded.annotation.is_empty() {
+        notes.push(format!(
+            "annotation column(s) not read as samples: {}",
+            loaded.annotation.join(", ")
+        ));
+    }
+    if !loaded.text.is_empty() {
+        warnings.push(format!(
+            "warning: column(s) holding text instead of numbers were skipped, not read as samples: {}",
+            loaded.text.join(", ")
         ));
     }
     if let Some(d) = duplicate_ids(m.samples.iter().map(String::as_str)) {
@@ -370,12 +506,12 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         ));
     }
     let empty: Vec<&str> = (0..m.samples.len())
-        .filter(|&j| m.data.iter().all(|r| r[j] == 0.0))
+        .filter(|&j| m.data.iter().all(|r| r[j] == 0.0 || r[j].is_nan()))
         .map(|j| m.samples[j].as_str())
         .collect();
     if !empty.is_empty() {
         warnings.push(format!(
-            "warning: {} sample(s) have no signal (every value is 0): {}; failed library or misread column? They will look like outliers in every check",
+            "warning: {} sample(s) have no signal (every value is 0 or missing): {}; failed library or misread column? They will look like outliers in every check",
             empty.len(),
             empty.iter().take(5).copied().collect::<Vec<_>>().join(", ")
         ));
@@ -392,6 +528,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
     }
     let n = m.samples.len();
     let (note, has_neg) = to_log(&mut m, &o.input_scale);
+    let filled = fill_missing(&mut m);
     notes.push(format!("{} genes x {} samples; {note}", m.genes.len(), n));
 
     let mut flags: Vec<Vec<Flag>> = (0..n).map(|_| vec![]).collect();
@@ -464,6 +601,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
     // ---------- sex check (2D Y vs XIST + Y-only fallback) ----------
     let yr = marker_rows(&m, Y_GENES, Y_ENSG);
     let xr = marker_rows(&m, X_GENES, X_ENSG);
+    let no_marker_value = |rows: &[usize], j: usize| rows.iter().all(|&i| filled[i][j]);
     let mut y_score = vec![f64::NAN; n];
     let mut x_score = vec![f64::NAN; n];
     let mut pred = vec![Sex::Ambiguous; n];
@@ -500,6 +638,9 @@ pub fn analyze(o: &Opts) -> Result<Report> {
                     "both Y and XIST low (Y={:.1}, XIST={:.1}); possible Y-loss, XIST silencing, or low depth",
                     y_score[j], x_score[j]
                 ));
+            } else if no_marker_value(&yr, j) || no_marker_value(&xr, j) {
+                pred[j] = Sex::Ambiguous;
+                ambig_detail[j] = Some("Y-gene or XIST values are missing for this sample".into());
             } else if (sexscore[j] - thr).abs() < 1.0 {
                 pred[j] = Sex::Ambiguous;
             } else if sexscore[j] > thr {
@@ -531,7 +672,7 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         let y_thr = (ya + yb) / 2.0;
         if y_gap >= 2.5 {
             for j in 0..n {
-                pred[j] = if (y_score[j] - y_thr).abs() < 0.5 {
+                pred[j] = if no_marker_value(&yr, j) || (y_score[j] - y_thr).abs() < 0.5 {
                     Sex::Ambiguous
                 } else if y_score[j] > y_thr {
                     Sex::Male
@@ -998,6 +1139,167 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         notes.push(format!("{ndup} near-duplicate sample pair(s) found"));
     }
 
+    // ---------- genotyping swap / duplicate / contamination checks ----------
+    let mut contam_skipped: Vec<Option<String>> = vec![None; n];
+    if let Some(gm) = crate::geno::load_geno(&o.geno)? {
+        let map = crate::geno::align_samples(&m.samples, &gm.samples);
+        notes.push(format!(
+            "genotypes loaded: {} sites x {} samples ({} matched expression IDs)",
+            gm.n_sites,
+            gm.samples.len(),
+            map.len()
+        ));
+        // Per-sample cross-contamination check via intermediate BAF fraction.
+        let (mut unscored, mut no_counts) = (0usize, 0usize);
+        let (mut shallow, mut unknown_depth) = (0usize, 0usize);
+        let min_dp = o.geno.min_contam_dp;
+        for (&ei, &gi) in &map {
+            let (score, sites) = crate::geno::contamination_score(&gm, gi).unwrap_or((0.0, 0));
+            if sites < o.geno.min_sites {
+                let inferred = crate::geno::unmeasured_alt_sites(&gm, gi);
+                contam_skipped[ei] = Some(if inferred > 0 {
+                    no_counts += 1;
+                    format!(
+                        "no read counts (AD) at {inferred} of {} sites with an alt allele",
+                        sites + inferred
+                    )
+                } else {
+                    unscored += 1;
+                    format!("only {sites} sites with alt reads")
+                });
+                continue;
+            }
+            match crate::geno::informative_depth(&gm, gi) {
+                Some(depth) if depth < min_dp as f64 => {
+                    shallow += 1;
+                    contam_skipped[ei] = Some(format!(
+                        "median depth {depth} at {sites} informative sites is below {min_dp}"
+                    ));
+                    continue;
+                }
+                Some(_) => {}
+                None => unknown_depth += 1,
+            }
+            if score >= 0.15 {
+                flags[ei].push(Flag {
+                    kind: "GENO_CONTAMINATION",
+                    detail: format!(
+                        "{:.0}% of {sites} informative sites show intermediate BAF (0.15-0.35 or 0.65-0.85)",
+                        score * 100.0
+                    ),
+                });
+            }
+        }
+        if unscored > 0 {
+            warnings.push(format!(
+                "warning: {unscored} sample(s) not checked for contamination: fewer than {} sites with alt reads",
+                o.geno.min_sites
+            ));
+        }
+        if no_counts > 0 {
+            warnings.push(format!(
+                "warning: {no_counts} sample(s) not checked for contamination: no read counts (AD), so fewer than {} sites have a measured allele fraction",
+                o.geno.min_sites
+            ));
+        }
+        if shallow > 0 {
+            warnings.push(format!(
+                "warning: {shallow} sample(s) not checked for contamination: median depth at informative sites below {min_dp} (--geno-min-contam-dp)"
+            ));
+        }
+        if unknown_depth > 0 {
+            notes.push(format!(
+                "contamination: sequencing depth is unknown for {unknown_depth} sample(s); samples with low depth (below about {min_dp}) may be flagged wrongly"
+            ));
+        }
+        // Pairwise checks across aligned expression samples.
+        let mut expr_ids: Vec<(usize, usize)> = map.iter().map(|(&e, &g)| (e, g)).collect();
+        expr_ids.sort_unstable_by_key(|&(e, _)| e);
+        let subj_col_opt = o.subject_col.as_deref();
+        let mut too_few_sites = 0usize;
+        for ia in 0..expr_ids.len() {
+            let (ea, ga) = expr_ids[ia];
+            let sa = subj_col_opt.and_then(|c| meta[ea].get(c)).map(String::as_str);
+            for &(eb, gb) in &expr_ids[ia + 1..] {
+                let sb = subj_col_opt.and_then(|c| meta[eb].get(c)).map(String::as_str);
+                let st = crate::geno::compare_samples(&gm, ga, gb);
+                if st.informative_sites < o.geno.min_sites {
+                    too_few_sites += 1;
+                    continue;
+                }
+                let matches = st.concordance >= o.geno.concordance_thr && st.ibs0 <= 0.02;
+                let mismatches = st.concordance < o.geno.concordance_thr || st.ibs0 > 0.03;
+                match (sa, sb) {
+                    (Some(a), Some(b)) if a == b && mismatches => {
+                        flags[ea].push(Flag {
+                            kind: "GENO_PAIR_MISMATCH",
+                            detail: format!(
+                                "declared same subject '{a}' as {} but genotype concordance is {:.1}% (IBS0={:.3}, n={})",
+                                m.samples[eb], st.concordance * 100.0, st.ibs0, st.informative_sites
+                            ),
+                        });
+                        flags[eb].push(Flag {
+                            kind: "GENO_PAIR_MISMATCH",
+                            detail: format!(
+                                "declared same subject '{b}' as {} but genotype concordance is {:.1}% (IBS0={:.3}, n={})",
+                                m.samples[ea], st.concordance * 100.0, st.ibs0, st.informative_sites
+                            ),
+                        });
+                    }
+                    (Some(a), Some(b)) if a != b && matches => {
+                        let msg = format!(
+                            "genotypes match {} (different subject '{b}' vs '{a}'; conc={:.1}%, IBS0={:.3}, n={})",
+                            m.samples[eb],
+                            st.concordance * 100.0,
+                            st.ibs0,
+                            st.informative_sites
+                        );
+                        flags[ea].push(Flag { kind: "GENO_SWAP", detail: msg });
+                        swap_hints[ea].push(m.samples[eb].clone());
+                        let msg_b = format!(
+                            "genotypes match {} (different subject '{a}' vs '{b}'; conc={:.1}%, IBS0={:.3}, n={})",
+                            m.samples[ea],
+                            st.concordance * 100.0,
+                            st.ibs0,
+                            st.informative_sites
+                        );
+                        flags[eb].push(Flag { kind: "GENO_SWAP", detail: msg_b });
+                        swap_hints[eb].push(m.samples[ea].clone());
+                    }
+                    (None, None) if matches && st.concordance >= 0.90 && st.ibs0 <= 0.015 => {
+                        flags[ea].push(Flag {
+                            kind: "GENO_DUPLICATE",
+                            detail: format!(
+                                "identical genotypes with {} (conc={:.1}%, IBS0={:.3}, n={})",
+                                m.samples[eb],
+                                st.concordance * 100.0,
+                                st.ibs0,
+                                st.informative_sites
+                            ),
+                        });
+                        flags[eb].push(Flag {
+                            kind: "GENO_DUPLICATE",
+                            detail: format!(
+                                "identical genotypes with {} (conc={:.1}%, IBS0={:.3}, n={})",
+                                m.samples[ea],
+                                st.concordance * 100.0,
+                                st.ibs0,
+                                st.informative_sites
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if too_few_sites > 0 {
+            warnings.push(format!(
+                "warning: {too_few_sites} sample pair(s) not compared by genotype: fewer than {} shared sites with an alt allele in either sample",
+                o.geno.min_sites
+            ));
+        }
+    }
+
     // ---------- report ----------
     let mut tsv = vec!["sample\tstatus\tpred_sex\tmeta_sex\tsex_score\tflags".to_string()];
     let mut status_v = vec![];
@@ -1025,6 +1327,9 @@ pub fn analyze(o: &Opts) -> Result<Report> {
             .collect();
         for s in sw {
             fl.push(format!("SWAP_PAIR: {s}"));
+        }
+        if let Some(why) = &contam_skipped[j] {
+            fl.push(format!("GENO_CONTAMINATION_NOT_CHECKED: {why}"));
         }
         if both && sw.is_empty() {
             fl.push("SWAP_SUSPECT: both sex and group labels disagree with expression; sample identity is probably wrong".into());
@@ -1564,6 +1869,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn small_matrix(ids: [&str; 6]) -> String {
+        let mut mat = format!("gene\t{}\n", ids.join("\t"));
+        for i in 0..30 {
+            mat.push_str(&format!("G{i}"));
+            for j in 0..6 {
+                mat.push_str(&format!("\t{:.2}", 5.0 + ((i * 7 + j * 3) % 5) as f64));
+            }
+            mat.push('\n');
+        }
+        mat
+    }
+
+    #[test]
+    fn contamination_is_scored_on_informative_sites_only() {
+        let d = std::env::temp_dir().join(format!("bs_contam_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ids = ["S1", "S2", "S3", "S4", "S5", "S6"];
+        let mat = small_matrix(ids);
+        // S1 is a mixture at 25 of its 50 informative sites, S2 is 0/0 everywhere, the rest are clean.
+        let mut baf = format!("variant\t{}\n", ids.join("\t"));
+        for i in 0..350 {
+            let (s1, clean) = match i {
+                0..25 => ("0.25", "0.5"),
+                25..50 => ("0.5", "0.5"),
+                _ => ("0.0", "0.0"),
+            };
+            baf.push_str(&format!(
+                "v{i}\t{s1}\t0.0\t{clean}\t{clean}\t{clean}\t{clean}\n"
+            ));
+        }
+        let (mp, bp) = (d.join("m.tsv"), d.join("baf.tsv"));
+        std::fs::write(&mp, mat).unwrap();
+        std::fs::write(&bp, baf).unwrap();
+        let mut o = Opts::new(mp.to_str().unwrap(), None);
+        o.geno.baf = Some(bp.to_str().unwrap().into());
+        let r = analyze(&o).unwrap();
+        let hit = |j: usize| r.flags[j].iter().any(|f| f.contains("GENO_CONTAMINATION:"));
+        assert!(
+            r.flags[0]
+                .iter()
+                .any(|f| f.contains("50% of 50 informative sites")),
+            "{:?}",
+            r.flags[0]
+        );
+        assert!((1..6).all(|j| !hit(j)), "{:?}", r.flags);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("1 sample(s) not checked for contamination")),
+            "{:?}",
+            r.warnings
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn contamination_needs_enough_depth() {
+        let d = std::env::temp_dir().join(format!("bs_contam_dp_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ids = ["LOW", "DEEP", "CLEAN", "FRAC", "S5", "S6"];
+        let mat = small_matrix(ids);
+        // LOW, DEEP and FRAC all have a BAF of 0.25 everywhere, from 20 reads, 40 reads and unknown depth.
+        let mut baf = format!("variant\t{}\n", ids.join("\t"));
+        for i in 0..50 {
+            baf.push_str(&format!("v{i}\t15:5\t30:10\t20:20\t0.25\t20:20\t20:20\n"));
+        }
+        let (mp, bp) = (d.join("m.tsv"), d.join("baf.tsv"));
+        std::fs::write(&mp, mat).unwrap();
+        std::fs::write(&bp, baf).unwrap();
+        let mut o = Opts::new(mp.to_str().unwrap(), None);
+        o.geno.baf = Some(bp.to_str().unwrap().into());
+        let r = analyze(&o).unwrap();
+        let has = |r: &Report, j: usize, s: &str| r.flags[j].iter().any(|f| f.starts_with(s));
+        let hits = |r: &Report| -> Vec<bool> {
+            (0..6).map(|j| has(r, j, "GENO_CONTAMINATION:")).collect()
+        };
+        assert_eq!(hits(&r), [false, true, false, true, false, false]);
+        // The skipped sample says so in its own row, and only that one does.
+        let skipped = "GENO_CONTAMINATION_NOT_CHECKED: median depth 20 ";
+        assert!(has(&r, 0, skipped), "{:?}", r.flags[0]);
+        assert!((1..6).all(|j| !has(&r, j, "GENO_CONTAMINATION_NOT_CHECKED")));
+        let warned = |r: &Report| {
+            let text = "1 sample(s) not checked for contamination: median depth";
+            r.warnings.iter().any(|w| w.contains(text))
+        };
+        assert!(warned(&r), "{:?}", r.warnings);
+        let note = "depth is unknown for 1 sample(s)";
+        assert!(r.notes.iter().any(|n| n.contains(note)), "{:?}", r.notes);
+
+        o.geno.min_contam_dp = 20;
+        let r = analyze(&o).unwrap();
+        assert!(hits(&r)[0] && !warned(&r));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn contamination_needs_read_counts_but_swap_detection_does_not() {
+        let d = std::env::temp_dir().join(format!("bs_contam_gt_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ids = ["S1", "S2", "S3", "S4", "S5", "S6"];
+        let (mp, vp, tp) = (d.join("m.tsv"), d.join("g.vcf"), d.join("meta.tsv"));
+        std::fs::write(&mp, small_matrix(ids)).unwrap();
+        std::fs::write(
+            &tp,
+            "sample\tpatient\nS1\tp1\nS2\tp2\nS3\tp3\nS4\tp4\nS5\tp5\nS6\tp6\n",
+        )
+        .unwrap();
+        // S1 and S2 share every genotype. The first `with_ad` sites have read counts, a quarter alt in S1's hets.
+        let run = |with_ad: usize, meta: bool| {
+            let mut vcf = format!(
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}\n",
+                ids.join("\t")
+            );
+            for i in 0..81usize {
+                let ad = i < with_ad;
+                let fmt = if ad { "GT:AD" } else { "GT" };
+                vcf.push_str(&format!("chr1\t{i}\t.\tA\tG\t.\tPASS\t.\t{fmt}"));
+                let own = i % 3;
+                for (j, g) in [own, own, (i + 1) % 3, i / 3 % 3, i / 9 % 3, (i / 3 + i) % 3]
+                    .into_iter()
+                    .enumerate()
+                {
+                    vcf.push_str(["\t0/0", "\t0/1", "\t1/1"][g]);
+                    if ad {
+                        let het = if j == 0 { ":30,10" } else { ":20,20" };
+                        vcf.push_str([":40,0", het, ":0,40"][g]);
+                    }
+                }
+                vcf.push('\n');
+            }
+            std::fs::write(&vp, vcf).unwrap();
+            let mut o = Opts::new(mp.to_str().unwrap(), meta.then(|| tp.to_str().unwrap()));
+            o.subject_col = meta.then(|| "patient".to_string());
+            o.geno.vcf = Some(vp.to_str().unwrap().into());
+            analyze(&o).unwrap()
+        };
+        let of_kind = |r: &Report, j: usize, kind: &str| -> Vec<String> {
+            let mine = r.flags[j].iter().filter(|f| f.starts_with(kind));
+            mine.cloned().collect()
+        };
+        let warned = |r: &Report, k: usize| {
+            let text = format!("{k} sample(s) not checked for contamination: no read counts (AD)");
+            r.warnings.iter().any(|w| w.contains(&text))
+        };
+
+        // GT only: nobody is scored, and each row says why.
+        let gt = run(0, false);
+        assert!(warned(&gt, 6), "{:?}", gt.warnings);
+        for j in 0..6 {
+            assert_eq!(
+                of_kind(&gt, j, "GENO_CONTAMINATION"),
+                [
+                    "GENO_CONTAMINATION_NOT_CHECKED: no read counts (AD) at 54 of 54 sites with an alt allele"
+                ]
+            );
+        }
+
+        // 36 sites with AD: S1 is scored on its 24 measured sites only, half of them mixed.
+        let part = run(36, false);
+        let hit = of_kind(&part, 0, "GENO_CONTAMINATION");
+        assert!(
+            hit.len() == 1 && hit[0].starts_with("GENO_CONTAMINATION: 50% of 24 "),
+            "{hit:?}"
+        );
+        assert!(of_kind(&part, 1, "GENO_CONTAMINATION").is_empty());
+
+        // 9 sites with AD are too few.
+        let few = run(9, false);
+        assert!(
+            of_kind(&few, 0, "GENO_CONTAMINATION")[0]
+                .contains("NOT_CHECKED: no read counts (AD) at 48 of 54")
+        );
+
+        // Duplicates and swaps use the genotypes, so they do not depend on AD.
+        let full = run(81, false);
+        let dup = of_kind(&gt, 0, "GENO_DUPLICATE");
+        assert_eq!(
+            dup,
+            ["GENO_DUPLICATE: identical genotypes with S2 (conc=100.0%, IBS0=0.000, n=54)"]
+        );
+        let (gt_meta, full_meta) = (run(0, true), run(81, true));
+        assert_eq!(of_kind(&gt_meta, 0, "GENO_SWAP").len(), 1);
+        assert_eq!(gt_meta.status[..2], ["LIKELY_SWAP", "LIKELY_SWAP"]);
+        for j in 0..6 {
+            for (a, b) in [(&gt, &full), (&gt_meta, &full_meta)] {
+                for kind in ["GENO_DUPLICATE", "GENO_SWAP", "GENO_PAIR_MISMATCH"] {
+                    assert_eq!(of_kind(a, j, kind), of_kind(b, j, kind));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn non_integer_expected_counts_and_na_warning() {
         let d = std::env::temp_dir().join(format!("bs_expcnt_{}", std::process::id()));
@@ -1595,6 +2093,120 @@ mod tests {
             r.notes
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Rewrite the clean demo matrix through `edit(line_no, cells)` and analyse it.
+    fn analyze_edited(tag: &str, prefix: &str, edit: impl Fn(usize, &mut Vec<String>)) -> Report {
+        let d = demo_dir(tag);
+        let text = std::fs::read_to_string(format!("{d}/clean_matrix.tsv")).unwrap();
+        let mut out = String::from(prefix);
+        for (i, l) in text.lines().enumerate() {
+            let mut f: Vec<String> = l.split('\t').map(String::from).collect();
+            edit(i, &mut f);
+            out.push_str(&f.join("\t"));
+            out.push('\n');
+        }
+        let mp = format!("{d}/{tag}.tsv");
+        std::fs::write(&mp, out).unwrap();
+        let r = analyze(&Opts::new(&mp, Some(&format!("{d}/clean_meta.tsv")))).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    }
+
+    #[test]
+    fn annotation_columns_are_not_samples() {
+        let insert = |f: &mut Vec<String>, cells: &[&str]| {
+            f.splice(1..1, cells.iter().map(|c| c.to_string()));
+        };
+        let fc = analyze_edited(
+            "featurecounts",
+            "# Program:featureCounts v2.0.6\n",
+            |i, f| {
+                if i == 0 {
+                    insert(f, &["Chr", "Start", "End", "Strand", "Length"]);
+                } else {
+                    insert(f, &["chr1;chr1", "100;900", "200;950", "+;+", "1500"]);
+                }
+            },
+        );
+        assert_eq!(
+            (fc.samples.len(), fc.count("OK")),
+            (40, 40),
+            "{:?}",
+            fc.samples
+        );
+        assert!(fc.warnings.is_empty(), "{:?}", fc.warnings);
+        assert!(
+            fc.notes
+                .iter()
+                .any(|n| n.contains("Chr, Start, End, Strand, Length"))
+        );
+
+        let gct = analyze_edited("gct", "#1.2\n1000\t40\n", |i, f| {
+            insert(f, &[if i == 0 { "Description" } else { "a protein" }]);
+        });
+        assert_eq!(
+            (gct.samples.len(), gct.count("OK")),
+            (40, 40),
+            "{:?}",
+            gct.samples
+        );
+
+        let gct3 = analyze_edited("gct3", "#1.3\n1000\t40\t1\t1\n", |i, f| {
+            insert(f, &[if i == 0 { "pr_name" } else { "a protein" }]);
+            if i == 0 {
+                let meta = vec!["7"; f.len()].join("\t"); // a numeric sample-metadata row
+                f.last_mut().unwrap().push_str(&format!("\n{meta}"));
+            }
+        });
+        assert_eq!(
+            (gct3.samples.len(), gct3.count("OK")),
+            (40, 40),
+            "{:?}",
+            gct3.samples
+        );
+        assert!(
+            !gct3.notes.iter().any(|n| n.contains(" 1001 genes")),
+            "{:?}",
+            gct3.notes
+        );
+
+        // Without a chromosome column these are ordinary sample names.
+        let named = analyze_edited("startend", "", |i, f| {
+            if i == 0 {
+                f.push("Start".into());
+                f.push("End".into());
+            } else {
+                f.push(f[1].clone());
+                f.push(f[2].clone());
+            }
+        });
+        assert_eq!(named.samples.len(), 42);
+    }
+
+    #[test]
+    fn missing_values_are_not_zero_expression() {
+        // A third of the first sample's genes (not XIST) are NA. Read as 0 it looks like a failed library.
+        let r = analyze_edited("missing", "", |i, f| {
+            if i % 3 == 1 {
+                f[1] = "NA".into();
+            }
+        });
+        assert_eq!(r.count("OK"), 40, "{:?}", r.flags);
+        let pc1: Vec<f64> = r.pcs.iter().map(|p| p[0].abs()).collect();
+        let others = pc1[1..].iter().cloned().fold(0.0, f64::max);
+        assert!(pc1[0] <= others * 1.1, "{} vs {others}", pc1[0]);
+
+        let mut m = Matrix {
+            genes: vec!["a".into(), "b".into()],
+            samples: vec!["s1".into(), "s2".into(), "s3".into()],
+            data: vec![vec![f64::NAN; 3], vec![2.0, f64::NAN, 4.0]],
+        };
+        assert_eq!(fill_missing(&mut m), vec![vec![false, true, false]]);
+        assert_eq!(
+            (m.genes, m.data),
+            (vec!["b".to_string()], vec![vec![2.0, 3.0, 4.0]])
+        );
     }
 
     #[test]

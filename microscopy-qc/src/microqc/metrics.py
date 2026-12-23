@@ -242,6 +242,15 @@ def _subsample(px: np.ndarray, limit: int = 50_000) -> np.ndarray:
     return px[::step]
 
 
+_NOISE_KERNEL = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float32)
+
+
+def pixel_noise(gray: np.ndarray, where: np.ndarray) -> float:
+    """Robust pixel noise SD over ``where`` from a high-pass filter that cancels image structure (Immerkaer 1996)."""
+    h = cv2.filter2D(gray.astype(np.float32), cv2.CV_32F, _NOISE_KERNEL)[where]
+    return float(1.4826 * np.median(np.abs(h - np.median(h))) / 6.0)
+
+
 def staining_metrics(
     img: np.ndarray,
     gray: np.ndarray,
@@ -253,7 +262,9 @@ def staining_metrics(
     """Stain intensity and colour features computed on the segmented foreground.
 
     ``fg_valid`` is False when no meaningful foreground exists (empty field, pure noise);
-    feature values are then NaN.
+    feature values are then NaN. In fluorescence the signal is compared with pixel noise, not
+    with the spread of the background: in confluent or defocused fields the background is dim
+    cells and halo, and judging by its spread would call those fields empty.
 
     fluorescence:
       log10_obj_integrated  median over objects of background-subtracted intensity summed
@@ -285,7 +296,7 @@ def staining_metrics(
             bg_sd = float(1.4826 * np.median(np.abs(bg_pix - bg_med)))
             signal = fg_mean - bg_mean
             weights = gray - bg_med
-        if signal <= 5 * max(bg_sd, 1e-6):
+        if signal <= 5 * max(pixel_noise(gray, ~fg), 1e-6):
             return out
         out["log10_fg_signal"] = float(np.log10(signal))
         out["log10_snr"] = float(np.log10(signal / max(bg_sd, 1e-6)))
@@ -356,14 +367,20 @@ def analyze_image(
     stack: str = "error",
     dark_offset: float = 0.0,
     bit_depth: Optional[int] = None,
+    scale: Optional[float] = None,
+    series: int = 0,
 ) -> Tuple[Dict[str, object], Optional[str]]:
-    """Compute all raw metrics for one file. Never raises: failures go into ``error``."""
+    """Compute all raw metrics for one file. Never raises: failures go into ``error``.
+
+    ``scale`` is the full-scale value for float images (see ``to_float``); ``series`` picks one
+    image series of a multi-series file.
+    """
     if modality not in MODALITIES:
         raise ValueError(f"modality must be one of {MODALITIES}, got {modality!r}")
     row: Dict[str, object] = {"path": str(path)}
     thumb = None
     try:
-        raw = load_image(path, channel=channel, stack=stack, rgb_any_dtype=(modality == "brightfield"))
+        raw = load_image(path, channel=channel, stack=stack, rgb_any_dtype=(modality == "brightfield"), series=series)
         row.update(clip_metrics(raw, modality))
         if dark_offset > 0:
             arr_sub = np.maximum(raw.astype(np.float32) - float(dark_offset), 0.0)
@@ -372,9 +389,9 @@ def analyze_image(
             elif np.issubdtype(raw.dtype, np.integer):
                 img = arr_sub / float(np.iinfo(raw.dtype).max)
             else:
-                img = to_float(arr_sub)
+                img = to_float(arr_sub, scale=scale)
         else:
-            img = to_float(raw, bit_depth=bit_depth)
+            img = to_float(raw, bit_depth=bit_depth, scale=scale)
 
         gray = to_gray(img, modality)
         row["height"], row["width"] = int(gray.shape[0]), int(gray.shape[1])

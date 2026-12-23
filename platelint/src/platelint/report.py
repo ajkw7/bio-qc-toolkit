@@ -10,7 +10,7 @@ from scipy import stats
 
 from .checks import CheckResult, Thresholds, check_plate, worst
 from .geometry import PlateFormat
-from .io import prepare
+from .io import prepare, unreadable_wells
 from .layout import recommend
 
 ICON = {"pass": "PASS", "warn": "WARN", "fail": "FAIL", "info": "INFO", "skip": "SKIP"}
@@ -171,9 +171,14 @@ def validate(df: pd.DataFrame, size: int | None = None, thresholds: Thresholds |
     """Validate every plate in a tidy table (columns: plate_id, row, col, value [, condition, role])."""
     th = thresholds or Thresholds()
     prepped = prepare(df, size)
+    unread = unreadable_wells(df)
     reports = []
     for pid, (d, fmt) in prepped.items():
         results, ctx = check_plate(d, th, fmt)
+        if pid in unread or len(d) == 0:
+            msg = f"wells holding text instead of a number: {unread[pid]}. They are left out; saturated wells are " \
+                  "the highest signals, so the plate reads low without them" if pid in unread else "no well has a value"
+            results.insert(0, CheckResult("unreadable_wells", "warn" if len(d) else "fail", msg))
         recs, req = recommend(results, ctx, d, fmt)
         reports.append(PlateReport(pid, fmt, len(d), results, recs, req, d, ctx))
     exp = []

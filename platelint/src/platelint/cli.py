@@ -4,18 +4,58 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 import pandas as pd
 
 from . import __version__
+from .checks import Thresholds
 from .geometry import FORMATS
-from .io import merge_layout, read_matrix, read_tidy
+from .io import merge_layout, prepare, read_matrix, read_tidy, unreadable_wells
 from .layout import export_worklist, optimise_layout, optimise_layouts, optimise_strips, parse_counts, parse_fixed, parse_wells, suggest_for_report
 from .report import validate
 from .simulate import LAYOUTS, SCENARIOS, Effects, design, simulate_plate
 
 SIZE_CHOICES = sorted(FORMATS)
+
+_THRESHOLD_HELP = {
+    "alpha": "significance level of every check",
+    "n_perm": "permutations per randomisation test",
+    "min_wells": "usable wells needed for the spatial checks",
+    "min_group": "wells a condition needs to contribute residuals",
+    "edge_d_warn": "edge effect size, in noise SDs",
+    "edge_d_fail": "edge effect size, in noise SDs",
+    "drift_warn": "row or column drift across the plate, in noise SDs",
+    "drift_fail": "row or column drift across the plate, in noise SDs",
+    "eps2_warn": "Kruskal-Wallis epsilon^2 of the row/column and sub-grid checks",
+    "eps2_fail": "Kruskal-Wallis epsilon^2 of the row/column and sub-grid checks",
+    "moran_warn": "Moran's I of spatial clusters",
+    "moran_fail": "Moran's I of spatial clusters",
+    "hotspot_d_warn": "hot-spot offset, in noise SDs",
+    "hotspot_d_fail": "hot-spot offset, in noise SDs",
+    "hotspot_clip": "clip residuals at this many noise SDs before the hot-spot scan",
+    "assoc_v_fail": "Cramer's V of condition vs position",
+    "join_excess_warn": "extra fraction of same-condition neighbours vs chance",
+    "join_excess_fail": "extra fraction of same-condition neighbours vs chance",
+    "zprime_warn": "warn when control Z' is below this",
+    "zprime_fail": "fail when control Z' is below this",
+    "seed": "random seed of the permutation tests",
+}
+
+
+def _add_thresholds(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("check thresholds")
+    for f in fields(Thresholds):
+        g.add_argument(f"--{f.name.replace('_', '-')}", dest=f"th_{f.name}", type=type(f.default), default=f.default,
+                       metavar="N", help=f"{_THRESHOLD_HELP[f.name]} (default: %(default)s)")
+
+
+def _thresholds(args) -> Thresholds:
+    th = Thresholds(**{f.name: getattr(args, f"th_{f.name}") for f in fields(Thresholds)})
+    th.validate()
+    return th
+
 
 
 def _load(args) -> pd.DataFrame:
@@ -24,9 +64,11 @@ def _load(args) -> pd.DataFrame:
         df = read_matrix(path)
     else:
         df = read_tidy(path, value_col=args.value_col, well_col=args.well_col, plate_col=args.plate_col)
+    if df.empty:
+        raise ValueError(f"{path}: no wells found")
     if args.layout:
         df = merge_layout(df, args.layout, condition_cols=args.condition_cols.split(",") if args.condition_cols else None,
-                          role_col=args.role_col)
+                          role_col=args.role_col, plate_col=args.layout_plate_col)
     if args.condition_col and args.condition_col in df.columns and args.condition_col != "condition":
         if "condition" in df.columns:
             df = df.drop(columns=["condition"])
@@ -39,7 +81,7 @@ def _load(args) -> pd.DataFrame:
 def cmd_check(args) -> int:
     from .plots import compare_layouts, diagnostic_figure
     df = _load(args)
-    rep = validate(df, size=args.size)
+    rep = validate(df, size=args.size, thresholds=args.thresholds)
     print(rep.to_text())
     if args.out:
         out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
@@ -48,7 +90,8 @@ def cmd_check(args) -> int:
         rep.summary_table().to_csv(out / "summary.csv", index=False)
         for p in rep.plates:
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in p.plate_id)
-            diagnostic_figure(p, str(out / f"{safe}_diagnostics.png"))
+            if p.n_measured:
+                diagnostic_figure(p, str(out / f"{safe}_diagnostics.png"))
             if p.layout_request:
                 new, _ = suggest_for_report(p)
                 sug = new.drop(columns=["ring", "is_edge", "is_corner", "quadrant", "subgrid"]).copy()
@@ -62,7 +105,7 @@ def cmd_check(args) -> int:
 def cmd_correct(args) -> int:
     from .correct import correct_positional
     df = _load(args)
-    fixed, infos = correct_positional(df, size=args.size, force=args.force)
+    fixed, infos = correct_positional(df, size=args.size, thresholds=args.thresholds, force=args.force)
     for i in infos:
         print(i.to_text())
     keep = [c for c in ("plate_id", "well", "row", "col", "condition", "role", "value_raw", "value", "correction") if c in fixed.columns]
@@ -70,7 +113,15 @@ def cmd_correct(args) -> int:
     out["row"], out["col"] = out["row"] + 1, out["col"] + 1
     out.rename(columns={"value": "value_corrected"}).to_csv(args.out, index=False)
     print(f"wrote {len(out)} wells to {args.out} (value_raw kept; value_corrected is position-corrected)")
-    return 0 if not any(i.refused for i in infos) else 2
+    unread = unreadable_wells(df)
+    for pid, what in unread.items():
+        print(f"warning: plate {pid!r}: wells left out because they hold text instead of a number: {what}", file=sys.stderr)
+    no_data = [pid for pid, (d, _) in prepare(df, args.size).items() if d.empty]
+    if no_data:
+        print(f"error: no readable values on plate(s): {', '.join(no_data)}", file=sys.stderr)
+    if no_data or any(i.refused for i in infos):
+        return 2
+    return 1 if unread else 0
 
 
 def cmd_simulate(args) -> int:
@@ -144,11 +195,13 @@ def main(argv=None) -> int:
     c.add_argument("--well-col")
     c.add_argument("--plate-col")
     c.add_argument("--layout", help="layout metadata csv/tsv/xlsx (row/col or well plus condition columns)")
+    c.add_argument("--layout-plate-col", help="layout column with the plate id, for one layout per plate (default: plate_id or plate)")
     c.add_argument("--condition-cols", help="comma-separated layout columns joined into the condition label")
     c.add_argument("--condition-col", help="existing column holding the condition label")
     c.add_argument("--role-col", help="column holding sample/neg/pos/blank roles")
     c.add_argument("--size", type=int, choices=SIZE_CHOICES, help="plate size (default: inferred)")
     c.add_argument("--out", help="directory for report, figures, suggested layouts")
+    _add_thresholds(c)
     c.set_defaults(func=cmd_check)
 
     r = sub.add_parser("correct", help="remove detected positional artefacts (refuses confounded layouts)")
@@ -158,12 +211,14 @@ def main(argv=None) -> int:
     r.add_argument("--well-col")
     r.add_argument("--plate-col")
     r.add_argument("--layout")
+    r.add_argument("--layout-plate-col")
     r.add_argument("--condition-cols")
     r.add_argument("--condition-col")
     r.add_argument("--role-col")
     r.add_argument("--size", type=int, choices=SIZE_CHOICES)
     r.add_argument("--force", action="store_true", help="correct even if the layout is confounded (risky)")
     r.add_argument("--out", default="corrected.csv")
+    _add_thresholds(r)
     r.set_defaults(func=cmd_correct)
 
     s = sub.add_parser("simulate", help="write simulated plate data to csv")
@@ -205,6 +260,11 @@ def main(argv=None) -> int:
     b.set_defaults(func=cmd_benchmark)
 
     args = p.parse_args(argv)
+    if args.func in (cmd_check, cmd_correct):
+        try:
+            args.thresholds = _thresholds(args)
+        except ValueError as exc:
+            p.error(str(exc))
     return args.func(args)
 
 

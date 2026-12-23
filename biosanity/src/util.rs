@@ -58,7 +58,10 @@ fn decimal_comma_to_point(cell: &str) -> String {
 }
 
 pub fn parse_table(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
-    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#')) // the reader skips comments too
+        .unwrap_or("");
     let delim = sniff_delimiter(first);
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delim)

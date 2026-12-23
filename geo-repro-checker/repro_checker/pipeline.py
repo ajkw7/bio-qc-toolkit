@@ -95,6 +95,65 @@ def _resolve_pairing(spec, cfg, prov, dataset, labels, log, variable) -> None:
         variable["statistics.paired_by"] = (["none"] + cands, "high")
 
 
+_BATCH_FIELD = re.compile(r"batch|scan ?date|hyb\w* ?date|\brun\b|\bplate\b|\blane\b|\bchip\b|sequencing date", re.I)
+
+
+def _adapt_to_source(cfg: dict, prov: dict, kind: str, variable: dict, log: AmbiguityLog) -> None:
+    """Defaults that fit the values actually loaded. Anything the spec pins is left alone."""
+
+    def use(key, value):
+        if prov[key] != "spec":
+            cfg[key], prov[key] = value, "data"
+
+    if kind == "rma":
+        use("preprocessing.log_transform", False)
+        use("preprocessing.normalization", "none")
+    elif kind == "counts":
+        use("preprocessing.count_mode", "log2_cpm")
+        if prov["preprocessing.filter"] == "default":
+            use("preprocessing.filter", "low_expression")
+        if prov["statistics.test"] == "default":
+            use("statistics.test", "limma_trend")
+        options, severity = variable["statistics.test"]
+        variable["statistics.test"] = (["limma_trend", *options], severity)
+        log.add(
+            "preprocess",
+            "The values are raw counts, and the defaults for microarray intensities do not suit them.",
+            f"Used log2(CPM + 1), filter {cfg['preprocessing.filter']!r} and test {cfg['statistics.test']!r}.",
+            "medium",
+            "statistics.test",
+            "data",
+        )
+
+
+def _resolve_batch(spec, cfg, prov, dataset, labels, log, variable) -> None:
+    """Find the batch field when the methods mention ComBat, and decide which corrections to try."""
+    usable = []
+    for col in dataset.meta.columns:
+        v = dataset.meta.loc[labels.index, col].fillna("").astype(str)
+        if _BATCH_FIELD.search(col) and (v != "").all() and 2 <= v.nunique() <= len(v) // 2:
+            tab = pd.crosstab(v, labels)
+            if ((tab > 0).sum(axis=1) > 1).any():  # at least one batch holds both groups
+                usable.append(col)
+    field_name = cfg["preprocessing.batch_field"]
+    stated = prov["preprocessing.batch_correction"] == "methods_text"
+    if cfg["preprocessing.batch_correction"] == "combat" and not field_name and prov["preprocessing.batch_correction"] != "spec":
+        if usable:
+            field_name = usable[0]
+            log.add("groups", f"The methods use ComBat without naming the batch; {usable} look like batch fields.", f"Used '{field_name}'.", "high", "preprocessing.batch_correction", "methods_text", usable)
+        else:
+            cfg["preprocessing.batch_correction"] = "none"
+            log.add("groups", "The methods use ComBat, but no metadata field looks like a batch.", "Ran without batch correction. Set preprocessing.batch_field if the batch is recorded under another name.", "high", "preprocessing.batch_correction", "methods_text")
+    field_name = field_name or (usable[0] if usable else None)
+    cfg["preprocessing.batch_field"] = field_name
+    if prov["preprocessing.batch_correction"] != "spec" and (stated or field_name):
+        options = ["none"] + (["combat"] if field_name else []) + (["sva"] if stated else [])
+        if len(options) > 1:
+            variable["preprocessing.batch_correction"] = (options, "high")
+        if not stated:
+            log.add("groups", f"'{field_name}' looks like a batch field, but the methods do not mention batch correction.", "Ran without it. ComBat is explored in the sensitivity run.", "medium", "preprocessing.batch_correction", "data", options)
+
+
 def run_check(
     spec,
     out_dir=None,
@@ -127,7 +186,9 @@ def run_check(
     p2g = probe_to_gene(dataset, cfg["preprocessing.gene_column"], log, alias, multi_gene=cfg["preprocessing.multi_gene"])
 
     variable = dict(VARIABLE)
+    _adapt_to_source(cfg, prov, dataset.kind, variable, log)
     _resolve_pairing(spec, cfg, prov, dataset, labels, log, variable)
+    _resolve_batch(spec, cfg, prov, dataset, labels, log, variable)
     design = build_design(dataset.meta, labels, cfg["statistics.covariates"], cfg["statistics.paired_by"], log)
     if cfg["statistics.test"] == "mannwhitney" and design.covariates is not None:
         log.add(
@@ -150,14 +211,15 @@ def run_check(
             ["limma_like", "limma_trend"],
         )
 
-    prep = prepare(dataset, design.labels, cfg, p2g, log, keep_pre_norm=True)
+    prep = prepare(dataset, design.labels, cfg, p2g, log, keep_pre_norm=True, covariates=design.covariates)
     if (
         prov["preprocessing.log_transform"] != "spec"
+        and dataset.kind != "rma"
         and cfg["preprocessing.count_mode"] != "log2_cpm"
         and float(np.nanmin(dataset.expr[design.labels.index].to_numpy(float))) >= 0.0
     ):
         variable["preprocessing.log_transform"] = ([True, False], "high")
-    cov = design.covariates.loc[prep.matrix.columns] if design.covariates is not None else None
+    cov = prep.model_covariates(design)
     de = differential_expression(prep.matrix, prep.is_case, cfg["statistics.test"], cfg["statistics.multiple_testing"], cov)
     sig = call_significant(de, cfg)
 

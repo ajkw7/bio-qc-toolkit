@@ -8,11 +8,14 @@ import random
 import pandas as pd
 
 from .ambiguity import AmbiguityLog
-from .analysis import Analyzer
+from .analysis import PRE_KEYS, Analyzer
 from .claims import evaluate_claims
 from .errors import ReproError
 from .spec import VARIABLE
 
+# Checked on 14 GEO series (validation/calibrate_sensitivity.py). Where the median leave-one-out overlap was at least 0.8
+# (8 series), 5 % measurement noise never crossed these limits; in the other 6 it did in 83-100 % of runs, and looser
+# limits did not fix that. report.py therefore warns when the hit list is unstable.
 CONSEQUENTIAL_REL_CHANGE = 0.10
 CONSEQUENTIAL_JACCARD = 0.80
 
@@ -87,6 +90,8 @@ def grid_search(an: Analyzer, cfg: dict, prov: dict, claims: dict | None, variab
     keys = free_params(prov, variable)
     if not keys:
         return pd.DataFrame()
+    # slowest-changing first: data preparation, then the design, then the test, so cached steps get reused
+    keys.sort(key=lambda k: 0 if k in PRE_KEYS else {"statistics.paired_by": 1, "statistics.test": 2, "statistics.multiple_testing": 3}.get(k, 4))
     value_lists = []
     for k in keys:
         opts = list(variable[k][0])
@@ -104,7 +109,8 @@ def grid_search(an: Analyzer, cfg: dict, prov: dict, claims: dict | None, variab
             idx = tuple(rng.randrange(len(v)) for v in value_lists)
             if idx not in seen:
                 seen.add(idx)
-                combos.append(tuple(value_lists[j][idx[j]] for j in range(len(value_lists))))
+                combos.append(idx)
+        combos = [tuple(value_lists[j][i] for j, i in enumerate(idx)) for idx in sorted(combos)]
     de0, sig0 = an.significant(cfg)
     base = set(sig0[sig0].index)
     rows = []
@@ -119,7 +125,7 @@ def grid_search(an: Analyzer, cfg: dict, prov: dict, claims: dict | None, variab
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows)
-    return df.sort_values(["claims_passed", "jaccard"], ascending=False).reset_index(drop=True)
+    return df.sort_values(["claims_passed", "jaccard"], ascending=False, kind="stable").reset_index(drop=True)
 
 
 def grid_marginals(grid: pd.DataFrame, keys: list[str]) -> pd.DataFrame:

@@ -172,24 +172,28 @@ def evaluate_claims(de: pd.DataFrame, sig: pd.Series, claims: dict | None) -> li
 
     tab = claims.get("_table")
     if tab is not None:
-        ours_idx = {str(g).upper(): g for g in de.index}
-        shared = [g for g in tab.index if g in ours_idx]
-        cover = len(shared) / max(len(tab), 1)
+        where = {str(g).upper(): i for i, g in enumerate(de.index)}
+        at = np.array([where.get(g, -1) for g in tab.index], dtype=int)
+        shared = at >= 0
+        cover = int(shared.sum()) / max(len(tab), 1)
+
+        def aligned(col: str) -> tuple[np.ndarray, np.ndarray]:
+            """The paper's and our values of `col` for shared genes, where both are finite."""
+            theirs, ours_v = tab[col].to_numpy(float)[shared], de[col].to_numpy(float)[at[shared]]
+            ok = np.isfinite(theirs) & np.isfinite(ours_v)
+            return theirs[ok], ours_v[ok]
+
         need_corr = float(claims.get("min_logfc_corr", DEFAULT_MIN_LOGFC_CORR))
         need_cov = float(claims.get("min_table_coverage", DEFAULT_MIN_TABLE_COVERAGE))
-        lfc_shared = [
-            g for g in shared if np.isfinite(tab.loc[g, "log2FC"]) and np.isfinite(de.loc[ours_idx[g], "log2FC"])
-        ]
-        if len(lfc_shared) < 10:
-            checks.append(dict(name="table_log2FC_correlation", claimed=need_corr, observed=float("nan"), passed=False, detail=f"only {len(lfc_shared)} of {len(tab)} table genes are in our results; cannot compare"))
+        paper_lfc, our_lfc = aligned("log2FC")
+        if len(paper_lfc) < 10:
+            checks.append(dict(name="table_log2FC_correlation", claimed=need_corr, observed=float("nan"), passed=False, detail=f"only {len(paper_lfc)} of {len(tab)} table genes are in our results; cannot compare"))
         else:
-            paper_lfc = tab.loc[lfc_shared, "log2FC"]
-            our_lfc = de.loc[[ours_idx[g] for g in lfc_shared], "log2FC"]
             rho = float(spearmanr(paper_lfc, our_lfc)[0])
-            nz = paper_lfc.to_numpy() != 0
+            nz = paper_lfc != 0
             sign_str = ""
             if nz.any():
-                agree = float(((paper_lfc.to_numpy()[nz] > 0) == (our_lfc.to_numpy()[nz] > 0)).mean())
+                agree = float(((paper_lfc[nz] > 0) == (our_lfc[nz] > 0)).mean())
                 sign_str = f", sign agreement {agree:.0%}"
             checks.append(
                 dict(
@@ -197,26 +201,24 @@ def evaluate_claims(de: pd.DataFrame, sig: pd.Series, claims: dict | None) -> li
                     claimed=need_corr,
                     observed=round(rho, 3) if np.isfinite(rho) else float("nan"),
                     passed=bool(np.isfinite(rho) and rho >= need_corr and cover >= need_cov),
-                    detail=f"Spearman rho {rho:.2f} on {len(lfc_shared)} shared genes{sign_str}; coverage {cover:.0%} (need rho >= {need_corr}, coverage >= {need_cov:.0%})",
+                    detail=f"Spearman rho {rho:.2f} on {len(paper_lfc)} shared genes{sign_str}; coverage {cover:.0%} (need rho >= {need_corr}, coverage >= {need_cov:.0%})",
                 )
             )
             need_p = float(claims.get("min_pval_corr", 0.85))
             for pcol in ("pvalue", "padj"):
                 if pcol not in tab:
                     continue
-                p_shared = [
-                    g for g in shared if np.isfinite(tab.loc[g, pcol]) and np.isfinite(de.loc[ours_idx[g], pcol])
-                ]
-                if len(p_shared) < 10:
+                paper_p, our_p = aligned(pcol)
+                if len(paper_p) < 10:
                     continue
-                rho_p = float(spearmanr(tab.loc[p_shared, pcol], de.loc[[ours_idx[g] for g in p_shared], pcol])[0])
+                rho_p = float(spearmanr(paper_p, our_p)[0])
                 checks.append(
                     dict(
                         name=f"table_{pcol}_correlation",
                         claimed=need_p,
                         observed=round(rho_p, 3) if np.isfinite(rho_p) else float("nan"),
                         passed=bool(np.isfinite(rho_p) and rho_p >= need_p and cover >= need_cov),
-                        detail=f"Spearman rho {rho_p:.2f} on {len(p_shared)} shared {pcol} values (need rho >= {need_p})",
+                        detail=f"Spearman rho {rho_p:.2f} on {len(paper_p)} shared {pcol} values (need rho >= {need_p})",
                     )
                 )
     return checks

@@ -79,7 +79,7 @@ def test_methods_text_hints_and_notes():
 def test_tool_limits_flagged():
     _, notes = scan_methods_text("A paired analysis with ComBat batch correction was done using DESeq2.")
     msgs = " ".join(n["message"] for n in notes)
-    assert "batch" in msgs.lower() and "count-based" in msgs  # pairing is handled by the pipeline, not flagged as a limit
+    assert "batch" in msgs.lower() and "count model" in msgs  # pairing is handled by the pipeline, not flagged as a limit
 
 
 def test_spec_value_beats_text_and_clash_is_logged():
@@ -145,7 +145,7 @@ def test_pinning_the_right_choices_reproduces(demo, tmp_path):
     spec_path, _ = demo
     spec = MethodsSpec.load(spec_path)
     spec.data["statistics"] = {"test": "welch", "multiple_testing": "none", "alpha": 0.05, "lfc_threshold": 1.0, "paired_by": "none"}
-    spec.data["preprocessing"] = {"normalization": "none", "filter": "none", "probe_collapse": "max_mean"}
+    spec.data["preprocessing"] = {"normalization": "none", "filter": "none", "probe_collapse": "max_mean", "batch_correction": "none"}
     res = run_check(spec)
     assert res.verdict == "REPRODUCED"
     assert res.oat.empty  # nothing left unpinned, so nothing to vary

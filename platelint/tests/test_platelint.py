@@ -11,6 +11,7 @@ from platelint import (
     SCENARIOS,
     correct_positional,
     export_worklist,
+    merge_layout,
     optimise_layout,
     optimise_layouts,
     optimise_strips,
@@ -20,6 +21,7 @@ from platelint import (
     validate,
 )
 from platelint.checks import Thresholds
+from platelint.cli import main
 from platelint.geometry import PlateFormat, all_wells, neighbour_edges, parse_well, well_name
 from platelint.layout import parse_counts, suggest_for_report
 from platelint.simulate import design, make_layout
@@ -89,6 +91,82 @@ def test_read_tidy_stringdtype_partial_one_based_and_excel(tmp_path):
     df_num.to_excel(xlsx, index=False)
     got_xlsx = read_tidy(xlsx)
     assert len(got_xlsx) == 2 and list(got_xlsx["row"]) == [1, 2]
+
+
+def _two_plates():
+    data = pd.concat([simulate_plate(96, "random", seed=i, plate_id=str(i + 1)) for i in range(2)], ignore_index=True)
+    data = data[["plate_id", "row", "col", "value"]]
+    lay = data[["plate_id", "row", "col"]].copy()
+    lay["cmpd"] = "p" + lay["plate_id"] + "_" + (lay["row"] % 4).astype(str)
+    lay["kind"] = "sample"
+    lay["plate_id"] = lay["plate_id"].astype(int)    # read back from a csv, ids like '1' are integers
+    lay[["row", "col"]] += 1
+    return data, lay
+
+
+@pytest.mark.parametrize("name", ["plate_id", "Plate", "barcode"])
+def test_merge_layout_per_plate(name):
+    data, lay = _two_plates()
+    out = merge_layout(data, lay.rename(columns={"plate_id": name}).sample(frac=1, random_state=0), condition_cols=["cmpd"],
+                       role_col="kind", plate_col="barcode" if name == "barcode" else None)
+    assert list(out.columns) == ["plate_id", "row", "col", "value", "condition", "role"]
+    pd.testing.assert_frame_equal(out[data.columns.to_list()], data)
+    assert (out["condition"] == "p" + data["plate_id"] + "_" + (data["row"] % 4).astype(str)).all()
+
+
+def test_merge_layout_single_layout_serves_every_plate():
+    data, lay = _two_plates()
+    one = lay[lay["plate_id"] == 1]
+    for layout in (one.drop(columns="plate_id"), one.assign(plate_id="template")):
+        out = merge_layout(data, layout, condition_cols=["cmpd"])
+        assert len(out) == len(data) and out["condition"].str.startswith("p1_").all()
+
+
+def test_merge_layout_rejects_unclear_plates():
+    data, lay = _two_plates()
+    with pytest.raises(ValueError, match=r"no wells for plate\(s\) 2; it describes 1"):
+        merge_layout(data, lay[lay["plate_id"] == 1], condition_cols=["cmpd"])
+    with pytest.raises(ValueError, match="--layout-plate-col"):
+        merge_layout(data, lay.rename(columns={"plate_id": "barcode"}), condition_cols=["cmpd"])
+    with pytest.raises(ValueError, match="'nope' not found"):
+        merge_layout(data, lay, condition_cols=["cmpd"], plate_col="nope")
+
+
+def test_cli_layout_per_plate(tmp_path):
+    data, lay = _two_plates()
+    data[["row", "col"]] += 1
+    data.to_csv(tmp_path / "d.csv", index=False)
+    lay.rename(columns={"plate_id": "barcode"}).to_csv(tmp_path / "l.csv", index=False)
+    main(["correct", str(tmp_path / "d.csv"), "--layout", str(tmp_path / "l.csv"), "--layout-plate-col", "barcode",
+          "--condition-cols", "cmpd", "--force", "--out", str(tmp_path / "o.csv")])
+    out = pd.read_csv(tmp_path / "o.csv")
+    assert (out["condition"].str[1].astype(int) == out["plate_id"]).all()
+
+
+def test_cli_thresholds(tmp_path, capsys):
+    f = tmp_path / "s.csv"
+    main(["simulate", "--size", "96", "--scenario", "edge_evaporation", "--out", str(f)])
+    args = ["check", str(f), "--condition-col", "condition", "--role-col", "role"]
+    capsys.readouterr()
+    main(args)
+    default = capsys.readouterr().out
+    assert default == validate(read_tidy(f)).to_text() + "\n"    # today's defaults
+    assert "[FAIL] edge_effect" in default
+    main([*args, "--edge-d-fail", "50"])
+    assert "[WARN] edge_effect" in capsys.readouterr().out
+    main([*args, "--edge-d-warn", "50", "--edge-d-fail", "50"])
+    assert "[PASS] edge_effect" in capsys.readouterr().out
+    main(["correct", str(f), "--condition-col", "condition", "--role-col", "role", "--out", str(tmp_path / "o.csv"),
+          "--edge-d-warn", "50", "--edge-d-fail", "50"])
+    assert "edge effect" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", [["--edge-d-warn", "3"], ["--n-perm", "50"], ["--alpha", "0"], ["--zprime-fail", "0.9"],
+                                 ["--min-group", "1"], ["--moran-warn", "nan"]])
+def test_cli_rejects_thresholds_that_cannot_work(tmp_path, capsys, bad):
+    with pytest.raises(SystemExit) as e:
+        main(["check", str(tmp_path / "unused.csv"), *bad])
+    assert e.value.code == 2 and bad[0][2:].replace("-", "_") in capsys.readouterr().err
 
 
 def test_duplicate_wells_raise():
@@ -222,6 +300,56 @@ def test_small_plate_skips_spatial_checks():
     d = simulate_plate(96, "random", seed=0).query("row < 3 and col < 4")
     rep = validate(d, size=96, thresholds=TH).plates[0]
     assert rep.get("positional_checks").status == "skip"
+
+
+def test_duplicate_conditions_n2_can_fail_edge_and_gradient_unbiased():
+    rng = np.random.default_rng(17)
+    lay = make_layout(96, "random", rng=rng)
+    # Force exact n=2 replicates per condition across all 96 wells (48 conditions).
+    conds = [f"C{i // 2:02d}" for i in range(96)]
+    rng.shuffle(conds)
+    df = simulate_plate(96, lay, SCENARIOS["clean"], seed=17)
+    df["condition"] = conds
+    df["role"] = "sample"
+    # Inject a strong 30% edge increase and known condition offsets.
+    cond_eff = {f"C{i:02d}": 1.0 + 0.03 * (i % 5) for i in range(48)}
+    df["value"] = df["condition"].map(cond_eff) * (1.0 + rng.normal(0.0, 0.04, size=96))
+    df.loc[df["ring"] == 0, "value"] *= 1.30
+    rep, st = verdicts(df)
+    assert st["edge_effect"] == "fail", f"expected n=2 edge fail, got {rep.get('edge_effect')}"
+    # Effect size should be unbiased (~+30%), not halved to ~+15%.
+    pct = rep.get("edge_effect").stats["edge_minus_interior_pct"]
+    assert 20.0 <= pct <= 42.0, f"expected unbiased edge %, got {pct}"
+
+
+def test_duplicate_conditions_n2_clean_passes():
+    rng = np.random.default_rng(23)
+    lay = make_layout(96, "random", rng=rng)
+    conds = [f"C{i // 2:02d}" for i in range(96)]
+    rng.shuffle(conds)
+    df = simulate_plate(96, lay, SCENARIOS["clean"], seed=23)
+    df["condition"] = conds
+    df["role"] = "sample"
+    df["value"] = 100.0 * (1.0 + rng.normal(0.0, 0.03, size=96))
+    _, st = verdicts(df)
+    assert st["edge_effect"] == "pass"
+    assert st["gradient"] == "pass"
+
+
+def test_unreplicated_n1_with_controls_can_fail_edge():
+    rng = np.random.default_rng(31)
+    lay = make_layout(96, "random", rng=rng)
+    df = simulate_plate(96, lay, SCENARIOS["clean"], seed=31)
+    # 16 replicated controls spanning edge and interior, plus 80 singleton sample conditions.
+    edge_idx = df.index[df["ring"] == 0][:8].tolist()
+    inner_idx = df.index[df["ring"] >= 1][:8].tolist()
+    ctrl_idx = set(edge_idx + inner_idx)
+    df["role"] = ["neg" if i in ctrl_idx else "sample" for i in df.index]
+    df["condition"] = ["DMSO" if i in ctrl_idx else f"S{i:03d}" for i in df.index]
+    df["value"] = 100.0 * (1.0 + rng.normal(0.0, 0.03, size=96))
+    df.loc[df["ring"] == 0, "value"] *= 1.35
+    rep, st = verdicts(df)
+    assert st["edge_effect"] == "fail", f"expected control-backed fail, got {rep.get('edge_effect')}"
 
 
 def test_randomisation_pvalues_roughly_uniform_under_null():
@@ -524,6 +652,64 @@ def test_read_matrix_rejects_zero_column_header(tmp_path):
         read_matrix(f)
 
 
+def _matrix_text(sep, fmt, n_rows=8, n_cols=12):
+    rng = np.random.default_rng(0)
+    rows = [sep.join(["", *map(str, range(1, n_cols + 1))])]
+    rows += [sep.join([chr(65 + r), *(fmt(v) for v in rng.uniform(0.2, 3.0, n_cols))]) for r in range(n_rows)]
+    return "\n".join(rows) + "\n"
+
+
+def test_decimal_commas_are_read(tmp_path):
+    f = tmp_path / "p.csv"
+    f.write_text(_matrix_text(",", lambda v: f"{v:.3f}"), encoding="utf-8")
+    want = read_matrix(f)["value"]
+    for sep, fmt in ((";", lambda v: f"{v:.3f}".replace(".", ",")), ("\t", lambda v: f"{v:.3f}".replace(".", ",")),
+                     (",", lambda v: '"' + f"{v:.3f}".replace(".", ",") + '"')):
+        f.write_text(_matrix_text(sep, fmt), encoding="utf-8")
+        d = read_matrix(f)
+        assert list(d["value"]) == list(want) and "unread" not in d
+
+    f.write_text("well;value\nA01;0,51\nA02;1,234\n", encoding="utf-8")
+    assert list(read_tidy(f)["value"]) == [0.51, 1.234]
+
+
+def test_ambiguous_or_shifted_numbers_are_rejected(tmp_path):
+    f = tmp_path / "p.csv"
+    f.write_text("\t1\t2\nA\t1,234\t5,678\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="thousands"):
+        read_matrix(f)
+    f.write_text("\t1\t2\nA\t1,234,567\t5,678\n", encoding="utf-8")
+    assert list(read_matrix(f)["value"]) == [1234567, 5678]
+    f.write_text("\t1\t2\nA\t0,51\t5.67\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mix"):
+        read_matrix(f)
+    # Unquoted decimal commas in a comma-separated file: 0,512 becomes two cells.
+    f.write_text(",1,2\nA,0,512,0,604\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="more cells"):
+        read_matrix(f)
+    f.write_text("row,col,value\nA,1,0,51\nA,2,0,49\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="more cells"):
+        read_tidy(f)
+
+
+@pytest.mark.parametrize("cmd", ["check", "correct"])
+def test_cli_fails_when_a_plate_cannot_be_read(tmp_path, capsys, cmd):
+    from platelint.cli import main
+    f, out = tmp_path / "p.csv", str(tmp_path / "out")
+    f.write_text(_matrix_text(",", lambda v: "OVER"), encoding="utf-8")
+    assert main([cmd, str(f), "--matrix", "--out", out]) == (1 if cmd == "check" else 2)
+    f.write_text("well,value\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no wells"):
+        main([cmd, str(f), "--out", out])
+    capsys.readouterr()
+
+    # Four readable wells are too few to check, which used to end in SKIP and exit code 0.
+    f.write_text("\n,1,2,3\nA,OVER,0.2,0.3\nB,OVER,0.5,0.4\n", encoding="utf-8")
+    assert main([cmd, str(f), "--matrix", "--out", out]) == 1
+    text = capsys.readouterr()
+    assert "2 (OVER x2)" in text.out + text.err
+
+
 def test_read_tidy_existing_value_and_plate_col():
     df = pd.DataFrame({
         "well": ["A01", "A02"],
@@ -590,3 +776,27 @@ def test_layout_reuse_accounts_for_well_coordinates():
     exp = validate(pd.concat([p1, p2], ignore_index=True), size=96, thresholds=TH)
     lr = {r.name: r for r in exp.experiment_results}["layout_reuse"]
     assert lr.status == "pass"
+
+
+def _hit_plate(seed, patch=0.0):
+    """Unlabelled 384-well plate with 5% strong hits scattered at random and, optionally, a real 5x5 patch."""
+    rng = np.random.default_rng(seed)
+    rows, cols = np.divmod(np.arange(384), 24)
+    value = 1000 * np.exp(rng.normal(0, 0.05, 384))
+    value[rng.choice(384, 19, replace=False)] *= 0.3
+    value[(abs(rows - 7) <= 2) & (abs(cols - 12) <= 2)] *= 1 + patch
+    return pd.DataFrame({"plate_id": "p", "row": rows, "col": cols, "value": value})
+
+
+def _hot_spot(df):
+    return validate(df, size=384, thresholds=Thresholds(n_perm=199)).plates[0].get("hot_spot")
+
+
+def test_scattered_hits_are_not_a_hot_spot():
+    # A Gaussian null flagged 81% of position-shuffled plates of the real Kc167 screen.
+    assert sum(_hot_spot(_hit_plate(s)).status != "pass" for s in range(20)) <= 2
+
+
+def test_real_patch_is_found_among_scattered_hits():
+    found = [_hot_spot(_hit_plate(s, patch=0.15)) for s in range(10)]  # three noise SDs
+    assert sum(r.status != "pass" for r in found) >= 9

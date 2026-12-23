@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Download and unpack Broad Bioimage Benchmark Collection archives.
 
-    python scripts/download_bbbc.py URL [URL ...] -d data/BBBC006
+    uv run scripts/download_bbbc.py URL [URL ...] -d data/BBBC006
 
 Each zip is unpacked into its own sub-folder (named after the zip) so that folder names
 such as ``BBBC006_v1_images_z_16`` stay available as metadata. Look up the exact file URLs

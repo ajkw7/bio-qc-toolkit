@@ -28,6 +28,9 @@ DEFAULTS: dict = {
     "preprocessing.max_missing": 0.0,
     "preprocessing.count_mode": "none",
     "preprocessing.gene_column": None,
+    "preprocessing.batch_correction": "none",
+    "preprocessing.batch_field": None,  # metadata field naming the batch (combat)
+    "preprocessing.n_sv": "auto",  # surrogate variables to add to the model (sva)
     "statistics.test": "welch",
     "statistics.multiple_testing": "BH",
     "statistics.alpha": 0.05,
@@ -57,6 +60,7 @@ VALID: dict = {
     "preprocessing.probe_collapse": {"max_mean", "max_var", "max_iqr", "mean", "median", "first"},
     "preprocessing.multi_gene": {"first", "drop"},
     "preprocessing.count_mode": {"none", "log2_cpm"},
+    "preprocessing.batch_correction": {"none", "combat", "sva"},
     "statistics.test": {"welch", "student", "limma_like", "limma_trend", "mannwhitney"},
     "statistics.multiple_testing": {"BH", "bonferroni", "holm", "none"},
     "figure.type": {"volcano", "pca", "boxplot", "heatmap"},
@@ -121,6 +125,8 @@ _CATEGORICAL = [
     ("statistics.multiple_testing", "BH", r"benjamini|\bBH\b|\bFDR\b|false discovery"),
     ("statistics.multiple_testing", "bonferroni", r"(?<!holm[- ])\bbonferroni\b"),
     ("statistics.multiple_testing", "none", r"(?:unadjusted|nominal|raw)\s+p(?:[- ]?values?)?|without\s+multiple[- ]?(?:testing|comparison)\s+correction"),
+    ("preprocessing.batch_correction", "combat", r"\bcombat\b"),
+    ("preprocessing.batch_correction", "sva", r"\bsva\b(?! package)|surrogate variables?"),
     ("preprocessing.probe_collapse", "max_mean", r"(?:highest|maximum|max)\s+(?:mean|average)\s+(?:expression|intensity|signal)?|most highly expressed probe"),
     ("preprocessing.probe_collapse", "max_var", r"(?:highest|maximum|max)\s+(?:variance|var)\b"),
     ("preprocessing.probe_collapse", "max_iqr", r"(?:highest|maximum|max)\s+(?:iqr|interquartile range)\b"),
@@ -129,9 +135,9 @@ _CATEGORICAL = [
 ]
 
 _TOOL_LIMITS = [
-    (r"batch[- ]?(?:effect|correct\w*)|\bcombat\b|covariate|adjusted for|surrogate variable|\bsva\b", "high", "Methods mention batch correction / covariate adjustment but the spec lists no statistics.covariates (ComBat and surrogate-variable methods are not implemented; named metadata fields can be modelled).", "Ran without covariates. Use `repro-check inspect` to find the metadata field and set statistics.covariates.", "statistics.covariates"),
-    (r"\bdeseq2?\b|\bedger\b|\bvoom\b|negative binomial|raw counts?", "high", "Methods describe count-based RNA-seq tooling; this tool works on continuous expression values from GEO.", "Used the submitted expression values with a general-purpose test.", "statistics.test"),
-    (r"\bCEL\b|\bRMA\b|gcrma|\bMAS5\b|\baffy\b|\boligo package", "medium", "Methods describe re-processing from raw files; the checker starts from the values submitted to GEO.", "Used the GEO-submitted matrix as-is (it may already be RMA-processed).", "preprocessing.normalization"),
+    (r"batch[- ]?(?:effect|correct\w*)|covariate|adjusted for", "high", "Methods mention batch correction / covariate adjustment but the spec lists no statistics.covariates.", "Ran without covariates. Use `repro-check inspect` to find the metadata field, then set statistics.covariates, or preprocessing.batch_correction: combat with preprocessing.batch_field.", "statistics.covariates"),
+    (r"\bdeseq2?\b|\bedger\b|\bvoom\b|negative binomial", "high", "Methods describe a count model (DESeq2, edgeR or voom); this tool has none.", "Tests log2-CPM values instead. Set statistics.test: limma_trend for the closest match, and expect differences for low-count genes.", "statistics.test"),
+    (r"\bCEL\b|\bRMA\b|gcrma|\bMAS5\b|\baffy\b|\boligo package", "medium", "Methods describe re-processing from raw files, but the values submitted to GEO are used unless the spec says otherwise.", "Set geo.source: cel with geo.cdf_path to redo RMA from the CEL files (GCRMA and MAS5 are not available).", "preprocessing.normalization"),
     (r"outliers?", "medium", "Methods mention outlier handling without naming the samples.", "No samples removed for being outliers.", None),
     (r"(?:filter\w*|remov\w+|exclud\w+)[^.]{0,50}(?:low|probes|genes|expressed)", "medium", "Methods mention filtering of probes/genes without an exact rule.", "Defaulted to no filter; 'low_expression' is explored in the sensitivity run.", "preprocessing.filter"),
 ]
@@ -241,8 +247,8 @@ def scan_methods_text(text: str) -> tuple[list[Hint], list[dict]]:
         notes.append(
             dict(
                 stage="methods",
-                message="Methods cite limma. 'limma_like' re-implements the non-robust empirical-Bayes moderated t-test and has not been validated against R limma.",
-                resolution="Used the re-implementation; treat small differences in p-values as expected.",
+                message="Methods cite limma. 'limma_like' re-implements the non-robust empirical-Bayes moderated t-test (it matches R limma to 1e-13 on validation/compare_with_limma.py; 'limma_trend' uses a different trend smoother and is only close).",
+                resolution="Used the re-implementation. limma's robust and array-weight options are not covered.",
                 severity="medium",
                 param="statistics.test",
                 source="tool_limit",
@@ -285,8 +291,12 @@ def resolve_config(spec: MethodsSpec, log: AmbiguityLog, extra_hints: list | Non
     hints, notes = scan_methods_text(spec.methods_text)
     hints = hints + list(extra_hints or [])
     for note in notes:
-        if note.get("param") == "statistics.covariates" and spec.get("statistics.covariates"):
+        if note.get("param") == "statistics.covariates" and (
+            spec.get("statistics.covariates") or spec.get("preprocessing.batch_correction") not in (None, "none")
+        ):
             continue  # the spec already models it
+        if spec.get("geo.source") == "cel" and "geo.source: cel" in note["resolution"]:
+            continue
         log.add(**note)
     by_param: dict[str, list[Hint]] = {}
     for h in hints:
@@ -373,6 +383,9 @@ def resolve_config(spec: MethodsSpec, log: AmbiguityLog, extra_hints: list | Non
             bound = f"({lo}, {hi}]" if strict_lo else f">= {lo}"
             raise ReproError(f"{key}: {val!r} must be {bound}.")
         cfg[key] = val
+    n_sv = cfg["preprocessing.n_sv"]
+    if n_sv != "auto" and (isinstance(n_sv, bool) or not isinstance(n_sv, int) or n_sv < 0):
+        raise ReproError(f"preprocessing.n_sv: {n_sv!r} must be 'auto' or a non-negative integer.")
     raw_top = cfg["figure.top_labels"]
     if isinstance(raw_top, bool) or not isinstance(raw_top, int) or raw_top < 0:
         raise ReproError(f"figure.top_labels: {raw_top!r} must be a non-negative integer.")
