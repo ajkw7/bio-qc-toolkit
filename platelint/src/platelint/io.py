@@ -360,6 +360,10 @@ def merge_layout(data: pd.DataFrame, layout: pd.DataFrame | str | Path,
 
 def prepare(df: pd.DataFrame, size: int | None = None) -> dict[str, tuple[pd.DataFrame, PlateFormat]]:
     """Split by plate, validate coordinates/duplicates, drop missing values, add geometry."""
+    blank = df["plate_id"].isna() | df["plate_id"].astype(str).str.strip().eq("")
+    if blank.any():
+        raise ValueError(f"{int(blank.sum())} of {len(df)} wells have no plate_id (merged spreadsheet cells keep it in the "
+                         "first row only); fill in the column")
     out = {}
     for pid, g in df.groupby("plate_id", sort=False):
         if len(g) == 0:

@@ -486,6 +486,26 @@ def test_channel_all_single_pass(tmp_path):
     assert df["error"].isna().all()
 
 
+@pytest.mark.parametrize("stack", ["error", "max"])
+def test_channel_all_splits_8bit_composites_but_not_rgb(tmp_path, stack):
+    fluo, rgb = tmp_path / "fluo", tmp_path / "rgb"
+    fluo.mkdir()
+    rgb.mkdir()
+    for i in range(4):
+        planes = [(synth.fluorescence(10 * c + i) // 257).astype(np.uint8) for c in range(3)]
+        tifffile.imwrite(fluo / f"c{i}.tif", np.stack(planes), imagej=True, metadata={"axes": "CYX"})
+        tifffile.imwrite(rgb / f"p{i}.tif", np.stack(planes), photometric="rgb", planarconfig="separate")
+    df = run_qc([fluo], workers=1, thumbnails=False, channel="all", stack=stack)
+    assert df["error"].isna().all()
+    assert df["group"].value_counts().to_dict() == {"ch0": 4, "ch1": 4, "ch2": 4}
+    # Colours of an RGB file are not channels, and --stack must not collapse them.
+    df = run_qc([rgb], workers=1, thumbnails=False, channel="all", stack=stack)
+    assert df["error"].isna().all() and set(df["group"]) == {"all"}
+    assert load_image(rgb / "p0.tif", stack=stack).ndim == 3
+    # In brightfield a channel axis of three is colour.
+    assert load_image(fluo / "c0.tif", stack=stack, rgb_any_dtype=True).ndim == 3
+
+
 def test_illumination_blur_decoupled_and_patchy_flagged(tmp_path):
     for i in range(14):
         _write(tmp_path, f"ok_{i:02d}.tif", synth.fluorescence(100 + i))

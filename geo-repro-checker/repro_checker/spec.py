@@ -168,7 +168,28 @@ def _parse_alpha(raw: str) -> float | None:
             return 10.0 ** int(m.group(1))
         except OverflowError:
             return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[x×*]\s*10\s*\^?\s*-\s*(\d+)", s)
+    if m:
+        return float(f"{m.group(1)}e-{m.group(2)}")
     return float(s)
+
+
+# Typographic quotes and dashes, usual in text copied from a PDF, to the plain ones the patterns use.
+_PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'", "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-"})
+
+_ABOVE = r"(?:>=|≥|>|exceeding|(?:greater|larger|higher|more) than(?: or equal to)?|at least|above)"
+_NUMBER = r"(\d+(?:\.\d+)?)"
+_LOG_FC = rf"\|?\s*log[\s_]*2?[\s_-]*[(\[]?\s*(?:fc|fold[-_ ]?change|ratio)\s*[)\]]?\s*(?:\(\s*\|?\s*(?:log\s*2?\s*)?fc\s*\|?\s*\))?\s*\|?\s*(?:(?:of\s+)?{_ABOVE}|(?:(?:cut-?off|threshold)\s+)?of)\s*{_NUMBER}"
+_LINEAR_FC = [
+    rf"fold[-_ ]?change\s*(?:\(\s*\|?\s*fc\s*\|?\s*\))?\s*\|?\s*(?:(?:of\s+)?{_ABOVE}|(?:(?:cut-?off|threshold)\s+)?of)\s*{_NUMBER}",
+    rf"\b(?-i:FC)\s*\|?\s*{_ABOVE}\s*{_NUMBER}",  # "FC" in capitals only: "Fc" is part of an antibody
+]
+_ALPHA = (
+    r"\b(fdr|false discovery rate|q|adjusted p|adj\.? ?p|p[-._ ]?adj(?:ust(?:ed)?)?|p)\b\.?[- ]?(?:val(?:ue)?s?)?\s*"
+    r"(\((?:fdr|q|adjusted|(?:adjusted |adj\.? ?)p|p[-._ ]?adj)(?:[- ]?val(?:ue)?s?)?\)|\))?\s*"
+    r"(?:(?:cut-?off|threshold)\s*(?:of|<=|≤|<)|(?:of\s*)?(?:<=|≤|<|less than|below)|(?<=fdr )of|(?<=rate )of|(?<=fdr\) )of)\s*"
+    r"(\d(?:\.\d+)?\s*[x×*]\s*10\s*\^?\s*-\s*\d+|0?\.\d+%?|\d+(?:\.\d+)?%|\d(?:\.\d+)?e-?\d+|10\^?-?\d+)"
+)
 
 
 def scan_methods_text(text: str) -> tuple[list[Hint], list[dict]]:
@@ -177,6 +198,7 @@ def scan_methods_text(text: str) -> tuple[list[Hint], list[dict]]:
     notes: list[dict] = []
     if not text.strip():
         return hints, notes
+    text = text.translate(_PLAIN)
 
     for param, value, pattern in _CATEGORICAL:
         for m in re.finditer(pattern, text, re.I):
@@ -190,8 +212,8 @@ def scan_methods_text(text: str) -> tuple[list[Hint], list[dict]]:
             return
         hints.append(Hint("statistics.lfc_threshold", val, ev))
 
-    # fold-change threshold: "log2FC >= 1", "2-fold", "fold change > 1.5"
-    for m in re.finditer(r"\|?\s*log\s*2?\s*(?:fc|fold[- ]change|ratio)\s*\|?\s*(?:>=|≥|>|of|exceeding)\s*(\d+(?:\.\d+)?)", text, re.I):
+    # fold-change threshold: "log2FC >= 1", "|log2(FC)| > 1", "2-fold", "fold change > 1.5", "FC > 2"
+    for m in re.finditer(_LOG_FC, text, re.I):
         _add_lfc(float(m.group(1)), m.group(0).strip())
     for m in re.finditer(r"(\d+(?:\.\d+)?)\s*[- ]?\s*fold", text, re.I):
         if re.match(r"\s*(?:cross[- ]?val|cv\b|dilut|cover|depth|enrich|repet|serial)", text[m.end() :], re.I):
@@ -199,22 +221,18 @@ def scan_methods_text(text: str) -> tuple[list[Hint], list[dict]]:
         x = float(m.group(1))
         if x > 1 and not _preceded_by_log(text, m.start()):
             _add_lfc(round(math.log2(x), 3), m.group(0).strip())
-    for m in re.finditer(r"fold[- ]change\s*(?:>=|≥|>|of|exceeding)\s*(\d+(?:\.\d+)?)", text, re.I):
+    for m in (m for pattern in _LINEAR_FC for m in re.finditer(pattern, text, re.I)):
         x = float(m.group(1))
         if x > 1 and not _preceded_by_log(text, m.start()):
             _add_lfc(round(math.log2(x), 3), m.group(0).strip())
 
     # significance threshold, remembering whether it was stated for raw p or an adjusted quantity
     raw_only = False
-    for m in re.finditer(
-        r"\b(fdr|q|adjusted p|adj\.? p|p)\s*(?:[- ]?values?)?\s*(?:<|≤|<=|less than)\s*(0?\.\d+%?|\d+(?:\.\d+)?%|\d(?:\.\d+)?e-?\d+|10\^?-?\d+)",
-        text,
-        re.I,
-    ):
-        val = _parse_alpha(m.group(2))
+    for m in re.finditer(_ALPHA, text, re.I):
+        val = _parse_alpha(m.group(3))
         if val is not None and 0 < val <= 1:
             hints.append(Hint("statistics.alpha", val, m.group(0).strip()))
-            if m.group(1).lower() == "p":
+            if m.group(1).lower() == "p" and (m.group(2) or ")") == ")":
                 raw_only = True
     if raw_only and not any(h.param == "statistics.multiple_testing" for h in hints):
         notes.append(
@@ -353,7 +371,7 @@ def resolve_config(spec: MethodsSpec, log: AmbiguityLog, extra_hints: list | Non
             if key in VARIABLE and not log.for_param(key):
                 log.add(
                     "methods",
-                    f"The methods do not state {key}.",
+                    f"No value for {key} was recognised in the methods.",
                     f"Defaulted to {default!r}.",
                     severity,
                     key,

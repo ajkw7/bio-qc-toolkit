@@ -76,6 +76,59 @@ def test_methods_text_hints_and_notes():
     assert "adjusted" in msgs and "Student" in msgs
 
 
+@pytest.mark.parametrize(
+    "text,param,value",
+    [
+        ("Student\u2019s t-test was used.", "test", "student"),
+        ("genes with |log2(FC)| \u2265 1.5", "lfc_threshold", 1.5),
+        ("log2(fold change) > 1", "lfc_threshold", 1.0),
+        ("log2 fold change (FC) > 2", "lfc_threshold", 2.0),
+        ("log2FoldChange > 1", "lfc_threshold", 1.0),
+        ("log2FC cutoff of 1", "lfc_threshold", 1.0),
+        ("fold change (FC) greater than 2", "lfc_threshold", 1.0),
+        ("a fold change of at least 2", "lfc_threshold", 1.0),
+        ("|FC| > 2", "lfc_threshold", 1.0),
+        ("padj < 0.01", "alpha", 0.01),
+        ("p.adjust < 0.01", "alpha", 0.01),
+        ("adj.P.Val < 0.01", "alpha", 0.01),
+        ("adjusted p-value (padj) < 0.01", "alpha", 0.01),
+        ("false discovery rate (FDR) < 0.1", "alpha", 0.1),
+        ("an FDR of 1%", "alpha", 0.01),
+        ("p-value cutoff of 0.01", "alpha", 0.01),
+        ("p < 1 \u00d7 10\u22125", "alpha", 1e-5),
+    ],
+)
+def test_methods_text_spellings(text, param, value):
+    hints, _ = scan_methods_text(text)
+    assert [h.value for h in hints if h.param == f"statistics.{param}"] == [value]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Cells were stained with anti-Fc > 2 h before sorting.",
+        "TP53 had a p of 0.03 (raw p) of 0.04.",
+        "P = 0.03",
+        "p53 < 0.5",
+        "time step < 0.05 s",
+        "log2 intensity above 6",
+        "log10 fold change > 1",
+        "RNA with an integrity number above 7 and n > 3 per group",
+        "10-fold cross-validation",
+        "fold changes were computed for 2 groups",
+    ],
+)
+def test_methods_text_does_not_invent_thresholds(text):
+    hints, _ = scan_methods_text(text)
+    assert not [h for h in hints if h.param in ("statistics.alpha", "statistics.lfc_threshold")]
+
+
+def test_adjusted_p_threshold_is_not_reported_as_raw():
+    for text, raw in (("padj < 0.05", False), ("p-value (adjusted) < 0.05", False), ("p < 0.05", True)):
+        _, notes = scan_methods_text(text)
+        assert any("without saying whether p-values were adjusted" in n["message"] for n in notes) is raw
+
+
 def test_tool_limits_flagged():
     _, notes = scan_methods_text("A paired analysis with ComBat batch correction was done using DESeq2.")
     msgs = " ".join(n["message"] for n in notes)

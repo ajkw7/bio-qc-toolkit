@@ -611,7 +611,7 @@ def detect_accel_motion(accel, accel_fs: float, n: int, fs: float, cfg: Config):
     if cfg.accel_abs is not None:
         act[good_bin] |= rms[good_bin] > cfg.accel_abs
     act = binary_dilation(act, structure=np.ones(3, bool)) & good_bin     # window context
-    bin_of = np.minimum((np.arange(n) / fs / cfg.hop_s).astype(int), nb)
+    bin_of = np.minimum((np.arange(n) / fs / (B / accel_fs)).astype(int), nb)   # B samples need not last hop_s
     ext = np.append(act, False)
     mask = ext[bin_of]
     info.update(active_fraction=float(act[good_bin].mean()), n_eval_bins=int(good_bin.sum()), evaluated=True)

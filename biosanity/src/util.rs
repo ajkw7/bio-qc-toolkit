@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Read a text file, transparently gunzipping.
+/// Read a text file, transparently gunzipping. bgzip files (most `.vcf.gz`) hold many gzip members.
 pub fn read_text(path: &str) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
     decode(bytes)
@@ -10,7 +10,7 @@ pub fn read_text(path: &str) -> Result<String> {
 
 pub fn decode(bytes: Vec<u8>) -> Result<String> {
     if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut d = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut d = flate2::read::MultiGzDecoder::new(&bytes[..]);
         let mut s = String::new();
         d.read_to_string(&mut s)?;
         Ok(s)
@@ -351,7 +351,19 @@ pub fn geo_platform_matrices(listing_html: &str, acc: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{geo_platform_matrices, parse_table};
+    use super::{decode, geo_platform_matrices, parse_table};
+    use std::io::Write;
+
+    #[test]
+    fn all_members_of_a_gzip_file_are_read() {
+        let mut bytes = vec![];
+        for part in ["a\tb\n", "1\t2\n", ""] {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+            e.write_all(part.as_bytes()).unwrap();
+            bytes.extend(e.finish().unwrap());
+        }
+        assert_eq!(decode(bytes).unwrap(), "a\tb\n1\t2\n");
+    }
 
     #[test]
     fn delimiter_is_sniffed_and_decimal_commas_converted() {

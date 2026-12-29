@@ -52,6 +52,19 @@ def test_accel_nan_gaps_do_not_trigger_false_motion():
     assert mask.sum() == 0
 
 
+@pytest.mark.parametrize("accel_fs", [50.0, 62.5, 31.25, 100 / 3])
+def test_accel_motion_stays_aligned_when_hop_is_not_a_whole_number_of_samples(accel_fs):
+    fs, dur = 100, 1200
+    ta = np.arange(int(dur * accel_fs)) / accel_fs
+    acc = np.random.default_rng(0).normal(0, 0.01, (len(ta), 3))
+    moving = (ta >= 1100) & (ta < 1110)
+    acc[moving] += np.random.default_rng(1).normal(0, 0.5, (moving.sum(), 3))
+    mask, _ = detect_accel_motion(acc, accel_fs, dur * fs, fs, Config())
+    t = np.arange(dur * fs) / fs
+    assert mask[(t >= 1100) & (t < 1110)].mean() > 0.95
+    assert not mask[(t < 1097) | (t > 1113)].any()
+
+
 def test_accel_pure_rotation_is_detected():
     fs = 50
     n = 60 * fs

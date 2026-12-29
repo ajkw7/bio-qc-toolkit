@@ -870,10 +870,13 @@ pub fn analyze(conc: &[f64], resp: &[f64], cfg: &Cfg) -> Analysis {
 
 // ---------------------------------------------------------------- input
 
+/// `Drug Name`, `drug-name` and `DRUG_NAME` are the same column.
+fn is_named(header: &str, names: &[&str]) -> bool {
+    names.contains(&header.to_lowercase().replace([' ', '-'], "_").as_str())
+}
+
 fn find_col(header: &[String], names: &[&str]) -> Option<usize> {
-    header
-        .iter()
-        .position(|h| names.contains(&h.to_lowercase().replace([' ', '-'], "_").as_str()))
+    header.iter().position(|h| is_named(h, names))
 }
 
 pub struct Opts {
@@ -974,25 +977,48 @@ fn load_curves_inner(o: &Opts) -> Result<Loaded> {
                 .filter(|(i, h)| {
                     *i != di
                         && *i != ri
-                        && [
-                            "id",
-                            "drug",
-                            "drug_name",
-                            "cell_line",
-                            "cell_line_name",
-                            "sample",
-                            "compound",
-                            "ccle_name",
-                            "pert_iname",
-                            "pert_id",
-                            "broad_id",
-                            "depmap_id",
-                        ]
-                        .contains(&h.to_lowercase().as_str())
+                        && is_named(
+                            h,
+                            &[
+                                "id",
+                                "drug",
+                                "drug_name",
+                                "cell_line",
+                                "cell_line_name",
+                                "sample",
+                                "compound",
+                                "ccle_name",
+                                "pert_iname",
+                                "pert_id",
+                                "broad_id",
+                                "depmap_id",
+                            ],
+                        )
                 })
                 .map(|(i, _)| i)
                 .collect(),
         };
+        if group_idx.is_empty() {
+            // Text that varies between rows probably names the curves.
+            let varied: Vec<&str> = (0..header.len())
+                .filter(|&i| i != di && i != ri)
+                .filter(|&i| {
+                    let mut text = rows
+                        .iter()
+                        .filter_map(|r| r.get(i))
+                        .filter(|c| !c.is_empty() && c.parse::<f64>().is_err());
+                    let first = text.next();
+                    text.any(|c| Some(c) != first)
+                })
+                .map(|i| header[i].as_str())
+                .collect();
+            if !varied.is_empty() {
+                notes.push(format!(
+                    "warning: no curve ID column recognised, so all rows are fitted as one curve; if one of these columns names the curves, pass it to --group-by: {}",
+                    varied.join(", ")
+                ));
+            }
+        }
         for r in &rows {
             let (Some(d), Some(v)) = (
                 r.get(di).and_then(|s| s.parse::<f64>().ok()),
@@ -1707,6 +1733,45 @@ mod tests {
         let g = load_curves(&o).unwrap();
         assert_eq!(g["X"].0.len(), 5);
         let _ = std::fs::remove_file(d);
+    }
+
+    #[test]
+    fn curve_id_columns_are_recognised_or_reported() {
+        let d = std::env::temp_dir().join(format!("bs_group_{}.csv", std::process::id()));
+        let load = |head: &str| {
+            std::fs::write(&d, format!("{head},Dose,Response\nA,L,1,0.9\nB,L,1,0.8\n")).unwrap();
+            let o = Opts {
+                input: d.to_string_lossy().into(),
+                group_by: None,
+                dose_col: None,
+                resp_col: None,
+                scale: "auto".into(),
+                out: None,
+                html: None,
+                json: None,
+                cfg: Cfg::default(),
+                quiet: true,
+            };
+            let l = load_curves_inner(&o).unwrap();
+            (l.curves.into_keys().collect::<Vec<_>>(), l.notes)
+        };
+        for head in [
+            "drug_name,cell_line",
+            "Drug Name,Cell Line",
+            "Drug-Name,CELL LINE",
+        ] {
+            let (keys, notes) = load(head);
+            assert_eq!(keys, ["A|L", "B|L"], "{head}");
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        // Not a known name: one curve, but the column that varies is pointed out.
+        let (keys, notes) = load("Treatment,Lab");
+        assert_eq!(keys, ["all"]);
+        assert!(
+            notes.len() == 1 && notes[0].ends_with("--group-by: Treatment"),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_file(&d);
     }
 
     #[test]

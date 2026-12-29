@@ -1060,6 +1060,14 @@ fn build_bond_graph(
     conect_pairs: &[(usize, usize)],
 ) -> Vec<Vec<usize>> {
     let mut bonds: Vec<Vec<usize>> = vec![Vec::new(); atoms.len()];
+    // Position of each atom's residue in the file. Neighbours in a chain are neighbours here too,
+    // even where the numbering has insertion codes (52, 52A) or jumps.
+    let mut res_pos = vec![0usize; atoms.len()];
+    for i in 1..atoms.len() {
+        let (a, b) = (&atoms[i - 1], &atoms[i]);
+        let same = a.chain == b.chain && a.seq == b.seq && a.icode == b.icode;
+        res_pos[i] = res_pos[i - 1] + usize::from(!same);
+    }
 
     for i in 0..atoms.len() {
         if !atoms[i].is_h() {
@@ -1134,9 +1142,10 @@ fn build_bond_graph(
                             } else if !a.is_het
                                 && !b.is_het
                                 && a.chain == b.chain
-                                && a.icode.is_empty()
-                                && b.icode.is_empty()
-                                && a.seq.abs_diff(b.seq) == 1
+                                && (res_pos[i].abs_diff(res_pos[j]) == 1
+                                    || (a.icode.is_empty()
+                                        && b.icode.is_empty()
+                                        && a.seq.abs_diff(b.seq) == 1))
                                 && d <= r_i + covalent_radius(&b.el) + 0.40
                             {
                                 // Biopolymer inter-residue link: peptide C-N or phosphodiester O3'-P.
@@ -1863,6 +1872,39 @@ mod tests {
         assert!(!c.has_h);
         assert_eq!(c.clashes.len(), 1);
         assert_eq!(c.high_b.len(), 1);
+    }
+
+    #[test]
+    fn peptide_bonds_across_insertion_codes_and_numbering_jumps_are_not_clashes() {
+        let screen = |ids: [&str; 3], third_n_x: f64| {
+            let mut s = String::new();
+            for (i, (name, id, x, y)) in [
+                ("N", ids[0], 0.0, 0.0),
+                ("CA", ids[0], 1.458, 0.0),
+                ("C", ids[0], 2.009, 1.420),
+                ("N", ids[1], 3.332, 1.536),
+                ("CA", ids[1], 3.970, 2.846),
+                ("CA", ids[2], third_n_x + 1.2, -0.8),
+                ("N", ids[2], third_n_x, 0.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                s += &format!(
+                    "ATOM  {:5}  {name:<3} GLY H{id:>5}   {x:8.3}{y:8.3}{:8.3}  1.00 20.00           {}\n",
+                    i + 1,
+                    0.0,
+                    &name[..1]
+                );
+            }
+            screen_coords(&s).clashes.len()
+        };
+        // Columns 23-27: four for the number, one for the insertion code.
+        assert_eq!(screen(["52 ", "53 ", "54 "], 40.0), 0);
+        assert_eq!(screen(["52 ", "52A", "53 "], 40.0), 0);
+        assert_eq!(screen(["52 ", "55 ", "56 "], 40.0), 0);
+        // A nitrogen of a residue further along the chain that sits on the carbon is still a clash.
+        assert!(screen(["52 ", "52A", "60 "], 2.4) > 0);
     }
 
     #[test]

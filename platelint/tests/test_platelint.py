@@ -800,3 +800,15 @@ def test_scattered_hits_are_not_a_hot_spot():
 def test_real_patch_is_found_among_scattered_hits():
     found = [_hot_spot(_hit_plate(s, patch=0.15)) for s in range(10)]  # three noise SDs
     assert sum(r.status != "pass" for r in found) >= 9
+
+
+def test_wells_without_a_plate_id_are_refused(tmp_path):
+    a, b = (simulate_plate(seed=s) for s in (1, 2))
+    df = pd.concat([a.assign(plate_id="P1"), b.assign(plate_id=None)], ignore_index=True)
+    path = tmp_path / "half.csv"
+    df[["plate_id", "well", "value"]].to_csv(path, index=False)
+    for text in (None, " "):
+        with pytest.raises(ValueError, match="96 of 192 wells have no plate_id"):
+            validate(df.fillna({"plate_id": text}) if text else df, thresholds=TH)
+    with pytest.raises(ValueError, match="have no plate_id"):
+        validate(read_tidy(path), thresholds=TH)

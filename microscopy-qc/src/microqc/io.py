@@ -146,7 +146,11 @@ def _infer_channel_axis_3d(shape: Tuple[int, ...]) -> Optional[int]:
 
 
 def get_channel_count(path: PathLike, rgb_any_dtype: bool = False, series: int = 0) -> int:
-    """Return number of selectable channels for ``path`` (1 for plain 2-D or RGB images)."""
+    """Return number of selectable channels for ``path`` (1 for plain 2-D or RGB images).
+
+    An explicit channel axis is only taken for colour with ``rgb_any_dtype`` (brightfield): 8-bit
+    fluorescence composites have one too, while RGB files store their colours as samples ('S').
+    """
     path = Path(path)
     if path.suffix.lower() in _TIFF_EXTS:
         import tifffile
@@ -166,7 +170,7 @@ def get_channel_count(path: PathLike, rgb_any_dtype: bool = False, series: int =
     if axes and len(axes) == len(shape):
         if "C" in axes:
             c_len = int(shape[axes.index("C")])
-            if c_len in (3, 4) and len(shape) == 3 and colour_ok:
+            if c_len in (3, 4) and len(shape) == 3 and rgb_any_dtype:
                 return 1
             return max(1, c_len)
         if "S" in axes:
@@ -256,7 +260,7 @@ def load_image(
                 arr = np.take(arr, channel, axis=c_idx)
                 axes = axes[:c_idx] + axes[c_idx + 1 :]
                 return _collapse_remaining_axes(arr, axes, stack, name)
-            if arr.ndim == 3 and n_ch in (3, 4) and colour_ok and stack == "error":
+            if arr.ndim == 3 and n_ch in (3, 4) and colour_ok and (stack == "error" or rgb_any_dtype):
                 arr = np.moveaxis(arr, c_idx, -1)
                 return arr[..., :3]
             if n_ch > 1:
@@ -275,7 +279,7 @@ def load_image(
                 arr = np.take(arr, channel, axis=s_idx)
                 axes = axes[:s_idx] + axes[s_idx + 1 :]
                 return _collapse_remaining_axes(arr, axes, stack, name)
-            if arr.ndim == 3 and n_s in (3, 4) and colour_ok and stack == "error":
+            if arr.ndim == 3 and n_s in (3, 4) and colour_ok:  # no other axis for ``stack`` to collapse
                 arr = np.moveaxis(arr, s_idx, -1)
                 return arr[..., :3]
 

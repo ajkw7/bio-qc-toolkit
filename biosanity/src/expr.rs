@@ -1216,12 +1216,16 @@ pub fn analyze(o: &Opts) -> Result<Report> {
         let mut expr_ids: Vec<(usize, usize)> = map.iter().map(|(&e, &g)| (e, g)).collect();
         expr_ids.sort_unstable_by_key(|&(e, _)| e);
         let subj_col_opt = o.subject_col.as_deref();
+        let subject = |j: usize| {
+            let s = subj_col_opt.and_then(|c| meta[j].get(c))?.trim();
+            (!s.is_empty()).then_some(s)
+        };
         let mut too_few_sites = 0usize;
         for ia in 0..expr_ids.len() {
             let (ea, ga) = expr_ids[ia];
-            let sa = subj_col_opt.and_then(|c| meta[ea].get(c)).map(String::as_str);
+            let sa = subject(ea);
             for &(eb, gb) in &expr_ids[ia + 1..] {
-                let sb = subj_col_opt.and_then(|c| meta[eb].get(c)).map(String::as_str);
+                let sb = subject(eb);
                 let st = crate::geno::compare_samples(&gm, ga, gb);
                 if st.informative_sites < o.geno.min_sites {
                     too_few_sites += 1;
@@ -2059,6 +2063,48 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn samples_without_a_subject_are_not_one_subject() {
+        let d = std::env::temp_dir().join(format!("bs_nosubj_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ids = ["S1", "S2", "S3", "S4", "S5", "S6"];
+        let (mp, vp, tp) = (d.join("m.tsv"), d.join("g.vcf"), d.join("meta.tsv"));
+        std::fs::write(&mp, small_matrix(ids)).unwrap();
+        std::fs::write(
+            &tp,
+            "sample\tpatient\nS1\t\nS2\t\nS3\tp3\nS4\tp3\nS5\tp5\nS6\tp6\n",
+        )
+        .unwrap();
+        let mut vcf = format!(
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}\n",
+            ids.join("\t")
+        );
+        for i in 0..81usize {
+            vcf.push_str(&format!("chr1\t{i}\t.\tA\tG\t.\tPASS\t.\tGT"));
+            for g in [i, i + 1, i / 3, i / 9, i / 27, i / 3 + i] {
+                vcf.push_str(["\t0/0", "\t0/1", "\t1/1"][g % 3]);
+            }
+            vcf.push('\n');
+        }
+        std::fs::write(&vp, vcf).unwrap();
+        let mut o = Opts::new(mp.to_str().unwrap(), Some(tp.to_str().unwrap()));
+        o.subject_col = Some("patient".into());
+        o.geno.vcf = Some(vp.to_str().unwrap().into());
+        let r = analyze(&o).unwrap();
+        let bad: Vec<bool> = r
+            .flags
+            .iter()
+            .map(|f| f.iter().any(|x| x.starts_with("GENO_PAIR_MISMATCH")))
+            .collect();
+        assert_eq!(
+            bad,
+            [false, false, true, true, false, false],
+            "{:?}",
+            r.flags
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
